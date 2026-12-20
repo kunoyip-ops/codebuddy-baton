@@ -4,7 +4,9 @@
 
 把 Codex 的任务交给本机 CodeBuddy Code CLI，在原对话收取结果。Baton 通过 stdio 连接 MCP 与 ACP，无需操控桌面、模拟输入或保持登录终端开启。
 
-**v0.2.0-beta.1** · Python 3.11+ · [Apache-2.0](LICENSE) · [变更记录](CHANGELOG.md)
+**main** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
+
+> 允许个人和企业内部使用，独立工作成果可商用。对外分发 Baton 或其衍生版本须免费并提供完整源码；销售、付费捆绑或提供收费服务须另获书面授权。下方安装命令指向已发布的 [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE)，该版本仍适用 Apache-2.0。
 
 ## 为什么做 CodeBuddy Baton？
 

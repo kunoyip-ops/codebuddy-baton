@@ -8,7 +8,7 @@ version = "0.2.0-beta.1"
 description = "Low-token independent-session MCP bridge for CodeBuddy ACP"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "Apache-2.0"
+license = "LicenseRef-CodeBuddy-Baton-1.0"
 license-files = ["LICENSE"]
 dependencies = []
 keywords = ["acp", "codebuddy", "codex", "mcp", "stdio"]

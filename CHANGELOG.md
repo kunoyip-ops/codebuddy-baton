@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.2.0-beta.1 — release candidate
+## Unreleased
+
+- Adopt CodeBuddy Baton Source-Available License 1.0 for this revision and subsequent distributions carrying it. Earlier Apache-2.0 grants remain unchanged.
+
+## 0.2.0-beta.1 — Apache-2.0
 
 - Dispatch and track CodeBuddy ACP sessions from a stdio MCP host.
 - Discover workspaces, create project folders and reuse idle sessions.

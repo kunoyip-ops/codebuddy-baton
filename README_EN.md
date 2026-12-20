@@ -4,7 +4,9 @@
 
 Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact result in the same conversation. Baton bridges MCP and ACP over stdio. It needs no desktop automation or persistent login terminal.
 
-**v0.2.0-beta.1** · Python 3.11+ · [Apache-2.0](LICENSE) · [Changelog](CHANGELOG.md)
+**main** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
+
+> Personal and internal business use is permitted, including commercial use of independent work products. External redistribution of Baton or derivatives must be free and include complete source. Sales, paid bundles and paid hosting require separate written permission. The installation commands below target [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE), which remains under Apache-2.0.
 
 ## Why CodeBuddy Baton?
 
