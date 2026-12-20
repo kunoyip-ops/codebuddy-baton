@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover - direct script execution
     try:
         from cb_baton import __version__ as PACKAGE_VERSION
     except Exception:
-        PACKAGE_VERSION = "0.2.0-beta.1"
+        PACKAGE_VERSION = "0.2.0-beta.2"
 
 DEBUG = os.environ.get("CB_MOCK_DEBUG") == "1"
 WRITE_LOCK = threading.Lock()
@@ -52,6 +52,8 @@ _STATE_DIR = os.environ.get("CB_MOCK_STATE_DIR") or ""
 _OUT = sys.stdout.buffer
 CLI_MODEL: str = "deepseek-v4.1-flash"
 CLI_EFFORT: str | None = None
+CLI_SWARM: bool = False
+CLI_SUBAGENT_PERMISSION_MODE: str | None = None
 
 HELP_TEXT = """Mock CodeBuddy CLI
 
@@ -61,6 +63,8 @@ Usage:
 Options:
   --model <id>         Set the model for this session
   --effort <level>     Thinking effort for a new session: minimal, low, medium, high, xhigh, or max
+  --swarm              Request official Agent Teams/swarm mode for the session
+  --subagent-permission-mode <mode>  Sub-agent permission mode (team mode uses default)
   -h, --help           Show this help
 
 Default model: deepseek-v4.1-flash
@@ -129,6 +133,8 @@ def save_session(session_id: str, session: dict[str, Any]) -> None:
                     "turns": int(session.get("turns", 0)),
                     "model": session.get("model"),
                     "effort": session.get("effort"),
+                    "swarm": bool(session.get("swarm", False)),
+                    "subagent_permission_mode": session.get("subagent_permission_mode"),
                 }
             ),
             encoding="utf-8",
@@ -154,6 +160,12 @@ def load_session_state(session_id: str) -> dict[str, Any] | None:
             "turns": int(data.get("turns", 0)),
             "model": data.get("model") if isinstance(data.get("model"), str) else CLI_MODEL,
             "effort": data.get("effort") if isinstance(data.get("effort"), str) else CLI_EFFORT,
+            "swarm": bool(data.get("swarm", CLI_SWARM)),
+            "subagent_permission_mode": (
+                data.get("subagent_permission_mode")
+                if isinstance(data.get("subagent_permission_mode"), str)
+                else CLI_SUBAGENT_PERMISSION_MODE
+            ),
             "busy": False,
             "cancel_event": None,
         }
@@ -184,29 +196,33 @@ def ask_permission(
     options: list[dict[str, str]],
     tool_call: dict[str, Any] | None = None,
     request_session_id: str | None = None,
+    request_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     request_id = alloc_id()
     event = threading.Event()
     holder: dict[str, Any] = {}
     with PENDING_LOCK:
         _PENDING[request_id] = {"event": event, "holder": holder}
+    params: dict[str, Any] = {
+        "sessionId": request_session_id if request_session_id is not None else session_id,
+        "toolCall": tool_call
+        or {
+            "toolCallId": "call_perm",
+            "title": "Mock execute command",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": {"command": "echo mock"},
+        },
+        "options": options,
+    }
+    if isinstance(request_meta, dict):
+        params["_meta"] = request_meta
     send_obj(
         {
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "session/request_permission",
-            "params": {
-                "sessionId": request_session_id if request_session_id is not None else session_id,
-                "toolCall": tool_call
-                or {
-                    "toolCallId": "call_perm",
-                    "title": "Mock execute command",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": {"command": "echo mock"},
-                },
-                "options": options,
-            },
+            "params": params,
         }
     )
     deadline = time.monotonic() + 10.0
@@ -261,6 +277,179 @@ def finish_prompt(request_id: Any, session_id: str, session: dict[str, Any], can
 
 def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt_text: str, turn: int, cancel_event: threading.Event) -> None:
     try:
+        if "[team]" in prompt_text:
+            emit_text(
+                session_id,
+                f"TEAM={'on' if session.get('swarm') else 'off'};"
+                f"SUBAGENT_PERMISSION_MODE={session.get('subagent_permission_mode') or 'none'};"
+                f"TURN={turn}",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if (
+            "[echo-prompt]" in prompt_text
+            or "[received-prompt]" in prompt_text
+            or "[prompt]" in prompt_text
+        ):
+            emit_text(
+                session_id,
+                "RECEIVED_PROMPT_BEGIN\n" + prompt_text + "\nRECEIVED_PROMPT_END",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[question-loop]" in prompt_text or "[ask-loop]" in prompt_text:
+            with STATE_LOCK:
+                session["question_loop"] = True
+        if session.get("question_loop") and prompt_text.lstrip().startswith(
+            "[CodeBuddy Baton 交互式问答回答]"
+        ):
+            payload = {
+                "question": f"第 {turn} 轮请选择继续方式？",
+                "options": [
+                    {"id": "yes", "label": "继续"},
+                    {"id": "no", "label": "停止"},
+                ],
+                "allow_free_text": True,
+            }
+            emit_text(
+                session_id,
+                "QUESTION:\n```baton-question\n"
+                + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                + "\n```",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[question-loop]" in prompt_text or "[ask-loop]" in prompt_text:
+            payload = {
+                "question": f"第 {turn} 轮请选择继续方式？",
+                "options": [
+                    {"id": "yes", "label": "继续"},
+                    {"id": "no", "label": "停止"},
+                ],
+                "allow_free_text": True,
+            }
+            emit_text(
+                session_id,
+                "QUESTION:\n```baton-question\n"
+                + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                + "\n```",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[question-no-free]" in prompt_text:
+            payload = {
+                "question": "只能选择给定选项？",
+                "options": [{"id": "a", "label": "方案 A"}],
+                "allow_free_text": False,
+            }
+            emit_text(
+                session_id,
+                "```baton-question\n"
+                + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                + "\n```",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[question-invalid]" in prompt_text:
+            emit_text(
+                session_id,
+                '需要确认：\n```baton-question\n{"question": "坏格式", "options": "not-a-list"}\n```',
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[question-oversize]" in prompt_text:
+            payload = {"question": "x" * 2500, "options": [], "allow_free_text": True}
+            emit_text(
+                session_id,
+                "```baton-question\n"
+                + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                + "\n```",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[question-multi]" in prompt_text:
+            block = (
+                '```baton-question\n{"question":"一？","options":[],"allow_free_text":true}\n```'
+            )
+            emit_text(session_id, block + "\n" + block)
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if (
+            "[question]" in prompt_text
+            or "[ask]" in prompt_text
+            or "[needs-input]" in prompt_text
+        ):
+            payload = {
+                "question": "请选择方案？",
+                "options": [
+                    {"id": "a", "label": "方案 A"},
+                    {"id": "b", "label": "方案 B"},
+                ],
+                "allow_free_text": True,
+            }
+            emit_text(
+                session_id,
+                "需要确认：\n```baton-question\n"
+                + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                + "\n```",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        normal_interrupt_match = re.search(
+            r"\[interrupt-normal(?::([0-9]+(?:\.[0-9]+)?))?\]", prompt_text
+        )
+        if normal_interrupt_match:
+            delay = (
+                float(normal_interrupt_match.group(1))
+                if normal_interrupt_match.group(1)
+                else 0.5
+            )
+            time.sleep(delay)
+            emit_text(session_id, "interrupt-normal-done")
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[interrupt-die-on-cancel]" in prompt_text:
+            with STATE_LOCK:
+                session["die_on_cancel"] = True
+            emit_text(session_id, "interrupt-waiting")
+            if cancel_event.wait(3600):
+                finish_prompt(request_id, session_id, session, cancel_event, "cancelled")
+            return
+        cancel_delay_match = re.search(
+            r"\[interrupt-cancel-delay(?::([0-9]+(?:\.[0-9]+)?))?\]", prompt_text
+        )
+        if cancel_delay_match:
+            delay = (
+                float(cancel_delay_match.group(1))
+                if cancel_delay_match.group(1)
+                else 0.3
+            )
+            if cancel_event.wait(10):
+                time.sleep(delay)
+                emit_text(session_id, "interrupt-cancelled-delayed")
+                finish_prompt(request_id, session_id, session, cancel_event, "cancelled")
+            else:
+                emit_text(session_id, "interrupt-cancel-delay-timeout")
+                finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        side_effect_match = re.search(
+            r"\[interrupt-side-effect(?::([A-Za-z0-9_.-]+))?\]", prompt_text
+        )
+        if side_effect_match:
+            name = side_effect_match.group(1) or "side-effect.txt"
+            if name in (".", "..") or name.startswith("."):
+                name = "side-effect.txt"
+            cwd = session.get("cwd") or os.getcwd()
+            try:
+                (Path(cwd) / name).write_text("side-effect\n", encoding="utf-8")
+                emit_text(session_id, "side-effect-written")
+            except OSError:
+                emit_text(session_id, "side-effect-write-failed")
+            if cancel_event.wait(60):
+                finish_prompt(request_id, session_id, session, cancel_event, "cancelled")
+            else:
+                finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
         if "[model]" in prompt_text:
             effort = session.get("effort")
             emit_text(
@@ -313,7 +502,35 @@ def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt
             }
             request_tool_call: dict[str, Any] | None = None
             request_session_id = session_id
-            if "[permission-write]" in prompt_text:
+            request_meta: dict[str, Any] | None = None
+            if "[permission-custom]" in prompt_text:
+                tool_update = None
+                try:
+                    raw_input = json.loads(os.environ.get("CB_MOCK_PERMISSION_RAW_INPUT", "{}"))
+                except ValueError:
+                    raw_input = {}
+
+                def _replace_cwd(value: Any, cwd: str) -> Any:
+                    if isinstance(value, str):
+                        return value.replace("{cwd}", cwd)
+                    if isinstance(value, dict):
+                        return {key: _replace_cwd(item, cwd) for key, item in value.items()}
+                    if isinstance(value, list):
+                        return [_replace_cwd(item, cwd) for item in value]
+                    return value
+
+                raw_input = _replace_cwd(raw_input, session.get("cwd") or os.getcwd())
+                tool_name = os.environ.get("CB_MOCK_PERMISSION_TOOL", "Read")
+                request_tool_call = {
+                    "toolCallId": "call_custom",
+                    "status": "pending",
+                    "rawInput": raw_input,
+                }
+                if os.environ.get("CB_MOCK_PERMISSION_META_STYLE") == "params":
+                    request_meta = {"codebuddy.ai/toolName": tool_name}
+                else:
+                    request_tool_call["_meta"] = {"codebuddy.ai/toolName": tool_name}
+            elif "[permission-write]" in prompt_text:
                 # Mirrors a real CodeBuddy request: no title/kind, tool name in _meta.
                 tool_update = None
                 request_tool_call = {
@@ -356,6 +573,7 @@ def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt
                 options,
                 tool_call=request_tool_call,
                 request_session_id=request_session_id,
+                request_meta=request_meta,
             )
             outcome = result.get("outcome") if isinstance(result, dict) else {}
             if not isinstance(outcome, dict):
@@ -450,8 +668,11 @@ def handle_message(msg: dict[str, Any]) -> None:
                 with STATE_LOCK:
                     session = _SESSIONS.get(session_id) if isinstance(session_id, str) else None
                     event = session.get("cancel_event") if session else None
+                    die_on_cancel = bool(session.get("die_on_cancel")) if session else False
                 if event is not None:
                     event.set()
+                if die_on_cancel:
+                    os._exit(0)
             return
         request_id = msg.get("id")
         if method == "initialize":
@@ -501,6 +722,8 @@ def handle_message(msg: dict[str, Any]) -> None:
                 "turns": 0,
                 "model": CLI_MODEL,
                 "effort": CLI_EFFORT,
+                "swarm": CLI_SWARM,
+                "subagent_permission_mode": CLI_SUBAGENT_PERMISSION_MODE,
                 "busy": False,
                 "cancel_event": None,
             }
@@ -578,7 +801,7 @@ def handle_message(msg: dict[str, Any]) -> None:
 
 
 def main(argv: list[str]) -> int:
-    global CLI_MODEL, CLI_EFFORT
+    global CLI_MODEL, CLI_EFFORT, CLI_SWARM, CLI_SUBAGENT_PERMISSION_MODE
     if "--version" in argv and "--acp" not in argv:
         sys.stdout.write(f"mock-codebuddy {PACKAGE_VERSION}\n")
         return 0
@@ -618,6 +841,15 @@ def main(argv: list[str]) -> int:
         elif arg.startswith("--effort="):
             flag = "--effort"
             value = arg.split("=", 1)[1]
+        elif arg == "--swarm":
+            CLI_SWARM = True
+            i += 1
+            continue
+        elif arg == "--subagent-permission-mode":
+            flag = "--subagent-permission-mode"
+        elif arg.startswith("--subagent-permission-mode="):
+            flag = "--subagent-permission-mode"
+            value = arg.split("=", 1)[1]
         if flag is not None:
             if value is None:
                 if i + 1 >= len(argv):
@@ -629,8 +861,10 @@ def main(argv: list[str]) -> int:
                 i += 1
             if flag == "--model":
                 CLI_MODEL = value
-            else:
+            elif flag == "--effort":
                 CLI_EFFORT = value
+            else:
+                CLI_SUBAGENT_PERMISSION_MODE = value
             continue
         i += 1
     pid_file = os.environ.get("CB_MOCK_PID_FILE")

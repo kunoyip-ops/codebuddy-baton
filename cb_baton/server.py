@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from . import __version__
+from .approval import ApprovalResult
 from .config import Config, load_config
 from .errors import BatonError
 from .manager import BatonManager
@@ -59,7 +60,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_list_sessions",
-        "description": "按最近使用倒序列出本进程会话元数据（不含对话内容）；include_history=true 时附带 CB_BATON_HISTORY_DIR 的最小历史元数据；可按 workspace_id/cwd/limit 过滤。",
+        "description": "按最近使用倒序列出本进程会话元数据；include_history=true 附带最小历史元数据；可按 workspace_id/cwd/limit/query 过滤（query 忽略大小写匹配 title/cwd/session_id）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -67,36 +68,43 @@ TOOLS: list[dict[str, Any]] = [
                 "cwd": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                 "include_history": {"type": "boolean", "default": False},
+                "query": {"type": "string", "description": "标题/目录/session_id 子串，忽略大小写"},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "cb_send",
-        "description": "异步派单。无 workspace_id 默认新建独立会话；workspace_id 默认复用同一精确 cwd 且 model/effort 相同的最近空闲会话，new_session=true 强制新建；session_id 继续指定会话；workspace_name（与 cwd/workspace_id/session_id 互斥）首次派单自动创建并注册。model 默认 deepseek-v4.1-flash；返回 run_id/session_id/continued_session/model/effort。",
+        "description": "异步派单。task/message、effort/reasoning_effort 等价（冲突拒绝）；忙时 followup 排队，interrupt 仅运行中且无审批/问答/检查/排队时取消确认后续发，steer 不支持；checks 成功后逐条人工确认，team 仅请求新会话 swarm（不保证组队），interactive 启用受限问答。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task": {"type": "string"},
-                "cwd": {"type": "string", "description": "白名单内的绝对目录；单根可省略"},
+                "message": {"type": "string"},
+                "cwd": {"type": "string"},
                 "session_id": {"type": "string"},
                 "workspace_id": {"type": "string"},
                 "workspace_name": {"type": "string"},
                 "new_session": {"type": "boolean"},
-                "model": {"type": "string", "description": "模型 id；默认 deepseek-v4.1-flash"},
-                "effort": {"type": "string", "description": "思考强度：minimal/low/medium/high/xhigh/max"},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "reasoning_effort": {"type": "string"},
+                "mode": {"type": "string", "enum": ["followup", "steer", "interrupt"]},
+                "team": {"type": "boolean"},
+                "checks": {"type": "array", "items": {"type": "string"}},
+                "interactive": {"type": "boolean"},
             },
-            "required": ["task"],
             "additionalProperties": False,
         },
     },
     {
         "name": "cb_dispatch",
-        "description": "派单并等待精简结果；支持 model/effort 与 workspace_id/workspace_name/new_session（同 cb_send），可带 session_id 继续会话，最多等 wait_timeout_s 秒。",
+        "description": "派单并等待；参数同 cb_send，加 wait_timeout_s（needs_input 提前返回）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task": {"type": "string"},
+                "message": {"type": "string"},
                 "cwd": {"type": "string"},
                 "session_id": {"type": "string"},
                 "workspace_id": {"type": "string"},
@@ -105,8 +113,12 @@ TOOLS: list[dict[str, Any]] = [
                 "wait_timeout_s": {"type": "number"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
+                "reasoning_effort": {"type": "string"},
+                "mode": {"type": "string", "enum": ["followup", "steer", "interrupt"]},
+                "team": {"type": "boolean"},
+                "checks": {"type": "array", "items": {"type": "string"}},
+                "interactive": {"type": "boolean"},
             },
-            "required": ["task"],
             "additionalProperties": False,
         },
     },
@@ -148,18 +160,146 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "cb_read_session",
+        "description": "只读本进程内存中会话的最近消息（用户、最终文本、工具名、时间）；每条至多 2000 字符，last 默认 10、最大 50；不读盘不写盘，重启后为空。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "last": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            },
+            "required": ["session_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_call",
+        "description": "白名单代理：cb_list_runs、cb_session_activity、cb_update_queued、cb_rename_session、cb_rename_workspace、cb_answer；未知返回目录。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "白名单中的工具名"},
+                "arguments": {"type": "object", "description": "目标工具的参数，默认 {}"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
-_TOOL_NAMES = {tool["name"] for tool in TOOLS}
+HIDDEN_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "cb_list_runs",
+        "description": "列出本进程内存中最近的 run（最新在前），可按 session_id 过滤；limit 默认 10、最大 100。只读。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_session_activity",
+        "description": "只读查看会话桥内活动：busy、活动 run、排队项、待审批、子进程；不包含 ACP 没有的子代理/后台作业/提醒。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_update_queued",
+        "description": "修改仍排队中的消息：edit 替换文本、remove 取消该排队项、steer 不支持并明确拒绝（不改状态）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["edit", "remove", "steer"]},
+                "message": {"type": "string", "description": "edit 的新文本（非空）"},
+            },
+            "required": ["run_id", "action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_rename_session",
+        "description": "仅在本进程内存设置会话显示标题，不改 ACP、磁盘或路径。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}, "title": {"type": "string"}},
+            "required": ["session_id", "title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_rename_workspace",
+        "description": "仅在本进程内存设置工作区显示标题（workspace_id 或 path 定位），不改目录或路径。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "workspace_id": {"type": "string"},
+                "path": {"type": "string"},
+            },
+            "required": ["title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_answer",
+        "description": "只提交当前 needs_input 问题的选项或文字并在同一会话继续；不能用于审批，过期/重复/已取消回答拒绝。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "question_id": {"type": "string"},
+                "answer": {"type": "string"},
+                "option": {"type": ["string", "integer"]},
+                "text": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+
+_TOOL_NAMES = {tool["name"] for tool in TOOLS} | {tool["name"] for tool in HIDDEN_TOOLS}
+_PROXY_TOOL_NAMES = {tool["name"] for tool in HIDDEN_TOOLS}
+_PROXY_CATALOG = json.dumps(
+    [
+        {
+            "name": tool["name"],
+            "description": tool["description"],
+            "inputSchema": tool["inputSchema"],
+        }
+        for tool in HIDDEN_TOOLS
+    ],
+    ensure_ascii=False,
+    separators=(",", ":"),
+)
 
 
 class McpServer:
     def __init__(self, config: Config | None = None):
         self.config = load_config() if config is None else config
         self.manager = BatonManager(self.config)
+        self.manager.elicitation_runner = self._elicit_for_active_dispatch
         self._write_lock = threading.Lock()
         self._out = sys.stdout.buffer
         self._closed = False
+        self._closing = False
+        self._input_closed = threading.Event()
+        self._server_req_lock = threading.Lock()
+        self._pending_client_requests: dict[Any, dict[str, Any]] = {}
+        self._next_server_req_id = 0
+        self._client_initialized = False
+        self._client_elicitation_declared = False
+        self._client_form_elicitation = False
+        self._call_ctx = threading.local()
         self._calls_cond = threading.Condition()
         self._active_calls = 0
 
@@ -171,16 +311,18 @@ class McpServer:
             except Exception:
                 pass
 
-    def _write(self, obj: dict[str, Any]) -> None:
+    def _write(self, obj: dict[str, Any]) -> bool:
         data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with self._write_lock:
             if self._closed:
-                return
+                return False
             try:
                 self._out.write(data)
                 self._out.flush()
+                return True
             except (BrokenPipeError, OSError, ValueError):
                 self._closed = True
+                return False
 
     def _respond(self, request_id: Any, result: dict[str, Any]) -> None:
         self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
@@ -204,12 +346,203 @@ class McpServer:
     def _initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         requested = params.get("protocolVersion") if isinstance(params, dict) else None
         version = requested if isinstance(requested, str) and requested in SUPPORTED_MCP_VERSIONS else DEFAULT_MCP_VERSION
+        capabilities = params.get("capabilities") if isinstance(params, dict) else None
+        elicitation = (
+            capabilities.get("elicitation") if isinstance(capabilities, dict) else None
+        )
+        declared = isinstance(elicitation, dict)
+        form_supported = False
+        if declared:
+            if "form" in elicitation:
+                form_supported = isinstance(elicitation.get("form"), dict)
+            else:
+                # MCP 2025-06-18 form elicitation is declared as {}; explicit
+                # url-only or other non-form shapes are not form support.
+                form_supported = len(elicitation) == 0
+        self._client_initialized = True
+        self._client_elicitation_declared = declared
+        self._client_form_elicitation = form_supported
+        self.manager.set_client_capabilities(
+            {
+                "initialized": True,
+                "elicitation_declared": declared,
+                "form_elicitation": form_supported,
+            }
+        )
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "codebuddy-baton", "version": __version__},
-            "instructions": "cb_list_models 从 CLI --help 查看模型/effort；cb_send/cb_dispatch 可带 model/effort（默认 deepseek-v4.1-flash）；cb_list_workspaces/cb_list_sessions 查看工作区与空闲会话；cb_create_workspace 幂等创建工作区；cb_dispatch 一次派单取精简结果，长任务用 cb_send 后 cb_wait；workspace_id 只复用同 cwd 且 model/effort 一致的空闲会话，workspace_name 首次派单自动创建，session_id 继续指定会话。默认拒绝审批；native 模式仅明确点击“仅允许一次”才放行。",
+            "instructions": "cb_list_models 查看模型/effort；cb_send/cb_dispatch 兼容 task/message 与 effort/reasoning_effort（冲突拒绝，默认 deepseek-v4.1-flash）；显式 session_id 忙碌时 mode=followup 有界排队，mode=interrupt 仅在运行中且无待审批/待回答/检查/排队时请求取消，收到原 prompt stopReason=cancelled 且子进程仍存活才同会话续发（不回滚已发生操作），mode=steer 不支持并提示替代方式；checks 仅任务成功后逐条原生人工确认执行（reject 模式不执行）；team 只请求新 ACP 会话开启官方 --swarm --subagent-permission-mode default，不保证实际组队且会话内禁止混用；interactive=true 才启用限定 baton-question JSON 问答，cb_answer 只提交当前问题选项或文字并在同会话继续，不能代审批。cb_list_workspaces/cb_list_sessions（支持 query）查看工作区与空闲会话；cb_read_session 只读本进程内存；cb_call 白名单代理 cb_list_runs/cb_session_activity/cb_update_queued/cb_rename_session/cb_rename_workspace/cb_answer。cb_dispatch 一次派单取精简结果（needs_input 提前返回），长任务用 cb_send 后 cb_wait；workspace_id 只复用同 cwd 且 model/effort/team 一致的空闲会话。默认拒绝审批；native 仅明确点击“仅允许一次”才放行；hybrid 仅自动放行 cwd 内安全的 txt/md/rst 读取与新建小文本写入，其余本人确认。",
         }
+
+    def _resolve_client_response(self, msg: dict[str, Any]) -> None:
+        request_id = msg.get("id")
+        with self._server_req_lock:
+            pending = self._pending_client_requests.pop(request_id, None)
+        if pending is None:
+            return
+        if "error" in msg:
+            pending["error"] = msg.get("error")
+        else:
+            pending["result"] = msg.get("result")
+        pending["event"].set()
+
+    def _remove_pending_client_request(self, request_id: Any) -> None:
+        with self._server_req_lock:
+            self._pending_client_requests.pop(request_id, None)
+
+    def _request_client(
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout_s: float,
+        cancel_event: threading.Event | None,
+        is_still_active: Any = None,
+    ) -> tuple[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            return "cancelled", None
+        if callable(is_still_active) and not is_still_active():
+            return "expired", None
+        with self._server_req_lock:
+            self._next_server_req_id += 1
+            request_id = f"cb_srv_{self._next_server_req_id}"
+            pending: dict[str, Any] = {
+                "event": threading.Event(),
+                "result": None,
+                "error": None,
+            }
+            self._pending_client_requests[request_id] = pending
+        sent = self._write(
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        )
+        if not sent:
+            self._remove_pending_client_request(request_id)
+            return "error", None
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        try:
+            while True:
+                if pending["event"].wait(0.05):
+                    if callable(is_still_active) and not is_still_active():
+                        self._remove_pending_client_request(request_id)
+                        return "expired", None
+                    break
+                if callable(is_still_active) and not is_still_active():
+                    self._remove_pending_client_request(request_id)
+                    self._write(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/cancelled",
+                            "params": {"requestId": request_id, "reason": "expired"},
+                        }
+                    )
+                    return "expired", None
+                if cancel_event is not None and cancel_event.is_set():
+                    self._remove_pending_client_request(request_id)
+                    self._write(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/cancelled",
+                            "params": {"requestId": request_id, "reason": "cancelled"},
+                        }
+                    )
+                    return "cancelled", None
+                if self._closed or self._closing or self._input_closed.is_set():
+                    self._remove_pending_client_request(request_id)
+                    return "error", None
+                if time.monotonic() >= deadline:
+                    self._remove_pending_client_request(request_id)
+                    self._write(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/cancelled",
+                            "params": {"requestId": request_id, "reason": "timeout"},
+                        }
+                    )
+                    return "timeout", None
+        finally:
+            self._remove_pending_client_request(request_id)
+        if pending["error"] is not None:
+            return "error", pending["error"]
+        return "ok", pending["result"]
+
+    @staticmethod
+    def _explicit_elicitation_confirm(result: dict[str, Any]) -> bool:
+        if result.get("action") != "accept":
+            return False
+        content = result.get("content")
+        if not isinstance(content, dict):
+            return False
+        # The requested form has exactly one field: allow_once.  Empty forms,
+        # aliases, extra keys and non-boolean truthy values are all rejected.
+        if set(content.keys()) != {"allow_once"}:
+            return False
+        return content.get("allow_once") is True
+
+    def _elicit_for_active_dispatch(
+        self,
+        spec: Any,
+        cancel_event: threading.Event,
+        timeout_s: float,
+        *,
+        run: Any = None,
+    ) -> ApprovalResult | None:
+        """Use form elicitation only for an active, associated cb_dispatch call."""
+        if not self._client_initialized or not self._client_form_elicitation:
+            return None
+        ctx = getattr(run, "client_context", None) if run is not None else None
+        if not isinstance(ctx, dict) or not ctx.get("active") or ctx.get("tool") != "cb_dispatch":
+            return None
+        if self._closed or self._closing or self._input_closed.is_set():
+            return None
+        message = spec.message + "\n\n请在表单中明确确认：仅本次放行；拒绝、取消或超时都不会执行。"
+        requested_schema = {
+            "type": "object",
+            "properties": {
+                "allow_once": {
+                    "type": "boolean",
+                    "title": "仅允许一次",
+                    "description": "仅允许本次工具调用；不会持久授权",
+                }
+            },
+            "required": ["allow_once"],
+        }
+
+        def _still_active() -> bool:
+            return bool(
+                isinstance(ctx, dict)
+                and ctx.get("active")
+                and ctx.get("tool") == "cb_dispatch"
+            )
+
+        try:
+            status, result = self._request_client(
+                "elicitation/create",
+                {"message": message, "requestedSchema": requested_schema},
+                timeout_s,
+                cancel_event,
+                is_still_active=_still_active,
+            )
+        except Exception:
+            return ApprovalResult(False, "elicitation_failed")
+        if status == "timeout":
+            return ApprovalResult(False, "elicitation_timeout")
+        if status == "cancelled":
+            return ApprovalResult(False, "elicitation_cancelled")
+        if status == "expired":
+            return ApprovalResult(False, "elicitation_expired")
+        if status != "ok" or not isinstance(result, dict):
+            return ApprovalResult(False, "elicitation_failed")
+        action = result.get("action")
+        if action == "decline":
+            return ApprovalResult(False, "elicitation_declined")
+        if action == "cancel":
+            return ApprovalResult(False, "elicitation_cancelled")
+        if not _still_active():
+            return ApprovalResult(False, "elicitation_expired")
+        if self._explicit_elicitation_confirm(result):
+            return ApprovalResult(True, "user_allowed_once")
+        return ApprovalResult(False, "elicitation_rejected")
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "cb_health":
@@ -222,10 +555,11 @@ class McpServer:
             result = self.manager.list_models(refresh=args.get("refresh", False))
             return self._tool_payload(self._success(result))
         if name == "cb_send":
-            if "task" not in args:
-                raise BatonError("invalid_params", "缺少 task")
+            if "task" not in args and "message" not in args:
+                raise BatonError("invalid_params", "缺少 task 或 message")
             result = self.manager.send(
-                args.get("task"),
+                task=args.get("task"),
+                message=args.get("message"),
                 cwd=args.get("cwd"),
                 session_id=args.get("session_id"),
                 workspace_id=args.get("workspace_id"),
@@ -233,13 +567,20 @@ class McpServer:
                 new_session=args.get("new_session"),
                 model=args.get("model"),
                 effort=args.get("effort"),
+                reasoning_effort=args.get("reasoning_effort"),
+                mode=args.get("mode"),
+                team=args.get("team"),
+                checks=args.get("checks"),
+                interactive=args.get("interactive"),
             )
             return self._tool_payload(self._success(result))
         if name == "cb_dispatch":
-            if "task" not in args:
-                raise BatonError("invalid_params", "缺少 task")
+            if "task" not in args and "message" not in args:
+                raise BatonError("invalid_params", "缺少 task 或 message")
+            ctx = getattr(self._call_ctx, "value", None)
             result = self.manager.dispatch(
-                args.get("task"),
+                task=args.get("task"),
+                message=args.get("message"),
                 cwd=args.get("cwd"),
                 session_id=args.get("session_id"),
                 workspace_id=args.get("workspace_id"),
@@ -248,6 +589,12 @@ class McpServer:
                 wait_timeout_s=args.get("wait_timeout_s"),
                 model=args.get("model"),
                 effort=args.get("effort"),
+                reasoning_effort=args.get("reasoning_effort"),
+                mode=args.get("mode"),
+                team=args.get("team"),
+                checks=args.get("checks"),
+                interactive=args.get("interactive"),
+                client_context=ctx,
             )
             return self._tool_payload(self._success(result))
         if name == "cb_list_workspaces":
@@ -262,6 +609,7 @@ class McpServer:
                         cwd=args.get("cwd"),
                         limit=args.get("limit"),
                         include_history=args.get("include_history", False),
+                        query=args.get("query"),
                     )
                 )
             )
@@ -279,6 +627,64 @@ class McpServer:
         if name == "cb_cancel":
             result = self.manager.cancel(run_id=args.get("run_id"), session_id=args.get("session_id"))
             return self._tool_payload(self._success(result))
+        if name == "cb_read_session":
+            result = self.manager.read_session(
+                args.get("session_id"), last=args.get("last")
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_answer":
+            result = self.manager.answer(
+                run_id=args.get("run_id"),
+                session_id=args.get("session_id"),
+                answer=args.get("answer"),
+                option=args.get("option"),
+                text=args.get("text"),
+                question_id=args.get("question_id"),
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_list_runs":
+            result = self.manager.list_runs(
+                session_id=args.get("session_id"), limit=args.get("limit")
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_session_activity":
+            result = self.manager.session_activity(args.get("session_id"))
+            return self._tool_payload(self._success(result))
+        if name == "cb_update_queued":
+            result = self.manager.update_queued(
+                run_id=args.get("run_id"),
+                action=args.get("action"),
+                message=args.get("message"),
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_rename_session":
+            result = self.manager.rename_session(
+                args.get("session_id"), args.get("title")
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_rename_workspace":
+            result = self.manager.rename_workspace(
+                title=args.get("title"),
+                workspace_id=args.get("workspace_id"),
+                path=args.get("path"),
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_call":
+            target = args.get("name")
+            if not isinstance(target, str) or not target:
+                raise BatonError("invalid_params", "name 必须是非空字符串")
+            arguments = args.get("arguments", {})
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                raise BatonError("invalid_params", "arguments 必须是对象")
+            if target not in _PROXY_TOOL_NAMES:
+                raise BatonError(
+                    "unknown_tool",
+                    f"未知或不支持代理的工具: {one_line(target, 80)}；"
+                    f"可代理目录（name/description/inputSchema）: {_PROXY_CATALOG}",
+                )
+            return self._call_tool(target, arguments)
         raise BatonError("unknown_tool", f"未知工具: {name}")
 
     def _handle_tools_call(self, request_id: Any, params: dict[str, Any]) -> None:
@@ -320,6 +726,9 @@ class McpServer:
     def _handle_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
         if not isinstance(method, str):
+            if "id" in msg and ("result" in msg or "error" in msg):
+                self._resolve_client_response(msg)
+                return
             if "id" in msg:
                 self._error(msg.get("id"), -32600, "Invalid Request")
             return
@@ -358,9 +767,19 @@ class McpServer:
             self._error(request_id, -32601, f"Method not found: {one_line(method, 80)}")
 
     def _run_tools_call(self, request_id: Any, params: dict[str, Any]) -> None:
+        name = params.get("name")
+        ctx = {
+            "active": name == "cb_dispatch",
+            "tool": name if isinstance(name, str) else None,
+            "request_id": request_id,
+        }
+        self._call_ctx.value = ctx
         try:
             self._handle_tools_call(request_id, params)
         finally:
+            ctx["active"] = False
+            if getattr(self._call_ctx, "value", None) is ctx:
+                self._call_ctx.value = None
             with self._calls_cond:
                 self._active_calls = max(0, self._active_calls - 1)
                 self._calls_cond.notify_all()
@@ -386,6 +805,8 @@ class McpServer:
                     if "id" in msg:
                         self._error(msg.get("id"), -32603, "Internal error")
         finally:
+            self._input_closed.set()
+            self._closing = True
             # Give already-dispatched quick tool calls a brief chance to flush
             # their responses before cancelling runs and closing child processes.
             deadline = time.monotonic() + SHUTDOWN_CALL_GRACE_S

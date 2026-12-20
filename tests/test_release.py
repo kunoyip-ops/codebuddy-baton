@@ -24,7 +24,7 @@ from typing import Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "package_release.py"
-VERSION = "0.2.0-beta.1"
+VERSION = "0.2.0-beta.2"
 CHECKSUM_FILE = "SHA256SUMS.txt"
 
 
@@ -145,6 +145,8 @@ class ProjectMetadataTests(unittest.TestCase):
         project = data["project"]
         self.assertEqual(project["name"], "codebuddy-baton")
         self.assertEqual(project["version"], VERSION)
+        self.assertEqual(project["license"], "LicenseRef-CodeBuddy-Baton-1.0")
+        self.assertEqual(project["license-files"], ["LICENSE"])
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(project.get("dependencies", []), [])
         self.assertEqual(project["scripts"], {"codebuddy-baton": "cb_baton.server:serve"})
@@ -239,7 +241,7 @@ class ReleaseScannerTests(unittest.TestCase):
         self.assertEqual(release.validate_version(VERSION), VERSION)
         self.assertEqual(release.verify_tag(f"v{VERSION}", VERSION), f"v{VERSION}")
         self.assertEqual(release.verify_tag(f"refs/tags/v{VERSION}", VERSION), f"v{VERSION}")
-        for bad_version in ("", "../0.2.0", "0.2", "0.2.0 beta", "0.2.0-beta.1/extra"):
+        for bad_version in ("", "../0.2.0", "0.2", "0.2.0 beta", "0.2.0-beta.2/extra"):
             with self.subTest(version=bad_version):
                 with self.assertRaises(release.ReleaseError):
                     release.validate_version(bad_version)
@@ -393,7 +395,7 @@ class ReleasePackagerTests(unittest.TestCase):
         )
         self.assertEqual(artifacts.checksums_path.read_text(encoding="utf-8"), expected_manifest)
         for line in expected_manifest.splitlines():
-            self.assertRegex(line, r"^[0-9a-f]{64}  codebuddy-baton-0\.2\.0-beta\.1\.(?:tar\.gz|zip)$")
+            self.assertRegex(line, r"^[0-9a-f]{64}  codebuddy-baton-0\.2\.0-beta\.2\.(?:tar\.gz|zip)$")
 
     def test_build_is_byte_reproducible(self) -> None:
         first_dir = self.tmp / "dist-first"

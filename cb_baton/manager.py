@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import approval
+from . import approval, hybrid, interactive
 from . import __version__
 from .acp import AcpProcess
 from .config import Config
@@ -42,11 +42,19 @@ from .util import clip_middle, one_line
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "timed_out"})
 MAX_SESSIONS = 128
 MAX_RUNS = 512
+MAX_QUEUED_RUNS = 16
+MAX_TRANSCRIPT_MESSAGES = 200
+MAX_SESSION_MESSAGE_CHARS = 2000
+MAX_SESSION_MESSAGE_LAST = 50
+MAX_RUN_LIST_LIMIT = 100
+MAX_DISPLAY_TITLE_CHARS = 200
 MAX_TEXT_MESSAGES = 8
 MAX_TOOL_ENTRIES = 64
 MAX_APPROVAL_RAW_CHARS = 6000
 MAX_APPROVAL_TITLE_CHARS = 300
 MAX_APPROVAL_TARGET_CHARS = 500
+INTERRUPT_PENDING_STATE = "pending_interrupt"
+INTERRUPT_COOLDOWN_S = 2.0
 _TARGET_KEYS = (
     "path",
     "file_path",
@@ -115,6 +123,25 @@ class PendingApproval:
             "target": self.target,
             "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)),
         }
+
+
+@dataclass
+class InterruptRequest:
+    token: str
+    target_run: "Run"
+    deadline: float
+    timer: threading.Timer | None = None
+
+
+@dataclass
+class InterruptCooldown:
+    token: str
+    old_run: "Run"
+    new_run: "Run"
+    session_id: str
+    acp: AcpProcess | None
+    deadline: float
+    timer: threading.Timer | None = None
 
 
 def _safe_display(value: Any, max_len: int) -> str | None:
@@ -281,6 +308,33 @@ def _validate_workspace_name(name: Any) -> str:
     return name
 
 
+def _iso_utc(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _clip_text(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    if limit <= 1:
+        return "…"[:limit], True
+    return text[: limit - 1] + "…", True
+
+
+def _validate_display_title(title: Any) -> str:
+    if not isinstance(title, str):
+        raise BatonError("invalid_title", "title 必须是字符串")
+    trimmed = title.strip()
+    if not trimmed:
+        raise BatonError("invalid_title", "title 不能为空")
+    if len(trimmed) > MAX_DISPLAY_TITLE_CHARS:
+        raise BatonError("invalid_title", f"title 不能超过 {MAX_DISPLAY_TITLE_CHARS} 字符")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+        raise BatonError("invalid_title", "title 不能含控制字符")
+    return trimmed
+
+
 class Session:
     def __init__(
         self,
@@ -295,6 +349,7 @@ class Session:
         model: str,
         effort: str | None = None,
         last_state: str = "idle",
+        team: bool = False,
     ):
         self.session_id = session_id
         self.cwd = cwd
@@ -305,6 +360,7 @@ class Session:
         self.seq = seq
         self.model = model
         self.effort = effort
+        self.team = team
         self.last_state = last_state
         self.active_run: Run | None = None
         self.last_run_id: str | None = None
@@ -312,18 +368,37 @@ class Session:
         self.last_used = self.created_at
         self.idle_since: float | None = None
         self.setup_lock = threading.Lock()
+        self.title: str | None = None
+        self.queue: list["Run"] = []
+        self.transcript: list[dict[str, Any]] = []
+        self.interrupt_cooldown: InterruptCooldown | None = None
 
 
 class Run:
-    def __init__(self, manager: "BatonManager", session: Session, prompt_chars: int):
+    def __init__(
+        self,
+        manager: "BatonManager",
+        session: Session,
+        prompt_chars: int,
+        prompt_text: str = "",
+        *,
+        checks: list[str] | None = None,
+        interactive_enabled: bool = False,
+        mode: str | None = None,
+    ):
         self.manager = manager
         self.session = session
         self.run_id = "run_" + uuid.uuid4().hex[:16]
+        self.prompt_text = prompt_text
+        self.prompt_preview = prompt_text[:200]
         self.prompt_chars = prompt_chars
         self.state = "queued"
         self.created_at = time.monotonic()
+        self.created_wall = time.time()
         self.started_at: float | None = None
+        self.started_wall: float | None = None
         self.finished_at: float | None = None
+        self.finished_wall: float | None = None
         self.stop_reason: str | None = None
         self.error_code: str | None = None
         self.error_message: str | None = None
@@ -343,6 +418,20 @@ class Run:
         self.usage: dict[str, Any] | None = None
         self.pending_approval: PendingApproval | None = None
         self.tool_details: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self.client_context: Any = None
+        self.checks: list[str] = list(checks or [])
+        self.checks_results: list[dict[str, Any]] | None = None
+        self.checks_running = False
+        self.interactive = bool(interactive_enabled)
+        self.interactive_rounds = 0
+        self.pending_question: dict[str, Any] | None = None
+        self.cancel_event = threading.Event()
+        self.prompt_inflight = False
+        self.mode = mode
+        self.interrupt_of: str | None = None
+        self.interrupt_request: InterruptRequest | None = None
+        self.interrupt_cooldown: InterruptCooldown | None = None
+        self.interrupt_timed_out = False
         self.event = threading.Event()
         self.timer: threading.Timer | None = None
         self.worker: threading.Thread | None = None
@@ -492,11 +581,26 @@ class Run:
         clipped, truncated, _ = clip_middle(stored, limit)
         return clipped, truncated, total
 
+    def reset_text(self, text: str = "") -> None:
+        self.messages.clear()
+        self.active_key = None
+        self.last_touched_key = None
+        self.auto_seq = 0
+        if text:
+            self._apply_text(text, None)
+
 
 class BatonManager:
-    def __init__(self, config: Config, dialog_runner=None):
+    def __init__(self, config: Config, dialog_runner=None, elicitation_runner=None):
         self.config = config
         self.dialog_runner = dialog_runner or approval.run_native_dialog
+        self.elicitation_runner = elicitation_runner
+        self._client_caps_lock = threading.Lock()
+        self.client_capabilities = {
+            "initialized": False,
+            "elicitation_declared": False,
+            "form_elicitation": False,
+        }
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
         self._sessions: "OrderedDict[str, Session]" = OrderedDict()
@@ -538,6 +642,19 @@ class BatonManager:
                 sys.stderr.flush()
             except Exception:
                 pass
+
+    def set_client_capabilities(self, summary: dict[str, Any]) -> None:
+        """Record sanitized MCP client capability facts from initialize."""
+        with self._client_caps_lock:
+            self.client_capabilities = {
+                "initialized": bool(summary.get("initialized", False)),
+                "elicitation_declared": bool(summary.get("elicitation_declared", False)),
+                "form_elicitation": bool(summary.get("form_elicitation", False)),
+            }
+
+    def _client_capabilities_snapshot(self) -> dict[str, bool]:
+        with self._client_caps_lock:
+            return dict(self.client_capabilities)
 
     def _require_ready(self, *, need_roots: bool = True) -> None:
         if self.config.errors:
@@ -830,10 +947,13 @@ class BatonManager:
 
     def _register_workspace_locked(self, root: Path, name: str | None = None) -> str:
         wid = _workspace_id_for(root)
+        existing = self._workspaces.get(wid, {})
+        default_name = name or root.name or str(root)
         self._workspaces[wid] = {
             "workspace_id": wid,
-            "name": name or root.name or str(root),
+            "name": default_name,
             "path": str(root),
+            "title": existing.get("title") or default_name,
         }
         self._workspace_roots[wid] = root
         return wid
@@ -1032,9 +1152,9 @@ class BatonManager:
 
     def _task_to_text(self, task: Any) -> str:
         if not isinstance(task, str) or not task.strip():
-            raise BatonError("invalid_task", "task 必须是非空字符串")
+            raise BatonError("invalid_task", "task/message 必须是非空字符串")
         if len(task) > self.config.max_task_chars:
-            raise BatonError("task_too_large", f"task 超过 {self.config.max_task_chars} 字符上限")
+            raise BatonError("task_too_large", f"task/message 超过 {self.config.max_task_chars} 字符上限")
         return task
 
     @staticmethod
@@ -1107,13 +1227,16 @@ class BatonManager:
             return exc
         return BatonError("internal_error", f"{stage}: {one_line(str(exc), 200)}")
 
-    def _spawn(self, cwd: str, *, model: str, effort: str | None) -> AcpProcess:
+    def _spawn(
+        self, cwd: str, *, model: str, effort: str | None, team: bool = False
+    ) -> AcpProcess:
         if self.config.backend is None:
             self._require_ready(need_roots=False)
         argv, env_extra = self.config.spawn_command(
             self._ensure_mock_dir() if self.config.backend == "mock" else "",
             model=model,
             effort=effort,
+            team=team,
         )
         acp = AcpProcess(
             argv,
@@ -1172,9 +1295,15 @@ class BatonManager:
         cwd: Any = None,
         limit: Any = None,
         include_history: Any = False,
+        query: Any = None,
     ) -> dict[str, Any]:
         if not isinstance(include_history, bool):
             raise BatonError("invalid_params", "include_history 必须是布尔值")
+        needle: str | None = None
+        if query is not None:
+            if not isinstance(query, str):
+                raise BatonError("invalid_params", "query 必须是字符串")
+            needle = query.strip().casefold() or None
         ws_id: str | None = None
         if workspace_id is not None:
             ws_id, _ = self._workspace_by_id(workspace_id)
@@ -1210,11 +1339,18 @@ class BatonManager:
                     "session_id": session.session_id,
                     "workspace_id": session.workspace_id,
                     "cwd": session.cwd,
+                    "title": session.title,
                     "busy": active is not None or session.setup_lock.locked(),
                     "active_run_id": active.run_id if active is not None else None,
                     "last_run_id": last.run_id if last is not None else None,
                     "last_run_state": last.state if last is not None else None,
                 }
+                if needle is not None:
+                    haystack = " ".join(
+                        [session.title or "", session.cwd, session.session_id]
+                    ).casefold()
+                    if needle not in haystack:
+                        continue
                 rows.append((session.last_used, session.seq, row, session))
             rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
             memory_rows = [(row, session) for _, _, row, session in rows[:lim]]
@@ -1260,6 +1396,10 @@ class BatonManager:
                 continue
             if resolved_cwd is not None and entry["cwd"] != resolved_cwd:
                 continue
+            if needle is not None:
+                haystack = " ".join([entry["cwd"], entry["session_id"]]).casefold()
+                if needle not in haystack:
+                    continue
             in_memory = entry["session_id"] in memory_sids
             history_busy = False
             if not in_memory and self._history_store is not None:
@@ -1277,6 +1417,7 @@ class BatonManager:
                     "session_id": entry["session_id"],
                     "workspace_id": entry_ws,
                     "cwd": entry["cwd"],
+                    "title": None,
                     "model": entry["model"],
                     "effort": entry["effort"],
                     "last_state": entry["last_state"],
@@ -1305,7 +1446,9 @@ class BatonManager:
             out["history_error"] = history_error
         return out
 
-    def _create_new_session(self, cwd: str, *, model: str, effort: str | None) -> Session:
+    def _create_new_session(
+        self, cwd: str, *, model: str, effort: str | None, team: bool = False
+    ) -> Session:
         owner = self._workspace_owner(Path(cwd))
         if owner is None:
             raise BatonError("root_not_allowed", f"cwd 不在白名单内: {cwd}")
@@ -1316,7 +1459,7 @@ class BatonManager:
                 raise BatonError("shutting_down", "服务正在关闭")
             if len(self._sessions) >= MAX_SESSIONS:
                 raise BatonError("too_many_sessions", f"会话数达到上限 {MAX_SESSIONS}")
-        acp = self._spawn(cwd, model=model, effort=effort)
+        acp = self._spawn(cwd, model=model, effort=effort, team=team)
         registered = False
         session: Session | None = None
         lock_held = False
@@ -1343,6 +1486,7 @@ class BatonManager:
                 seq=0,
                 model=model,
                 effort=effort,
+                team=team,
             )
             session.setup_lock.acquire()
             lock_held = True
@@ -1376,7 +1520,12 @@ class BatonManager:
                 "session_resume_unsupported",
                 "ACP 后端未声明 loadSession，无法在子进程关闭后继续该会话；请新建会话",
             )
-        acp = self._spawn(session.cwd, model=session.model, effort=session.effort)
+        acp = self._spawn(
+            session.cwd,
+            model=session.model,
+            effort=session.effort,
+            team=session.team,
+        )
         registered = False
         try:
             try:
@@ -1408,6 +1557,7 @@ class BatonManager:
         ws_id: str | None,
         model_arg: str | None,
         effort_arg: str | None,
+        team_arg: bool | None = None,
     ) -> Session | None:
         """Restore one explicitly named historical session through session/load.
 
@@ -1452,6 +1602,7 @@ class BatonManager:
             raise BatonError("workspace_session_mismatch", "历史 session_id 不属于指定 workspace_id")
         effective_model = model_arg if model_arg is not None else entry["model"]
         effective_effort = effort_arg if effort_arg is not None else entry["effort"]
+        effective_team = bool(team_arg) if team_arg is not None else False
         self._validate_selection(effective_model, effective_effort)
         if model_arg is not None and model_arg != entry["model"]:
             raise BatonError(
@@ -1493,7 +1644,12 @@ class BatonManager:
         registered = False
         session: Session | None = None
         try:
-            acp = self._spawn(stored_cwd, model=effective_model, effort=effective_effort)
+            acp = self._spawn(
+                stored_cwd,
+                model=effective_model,
+                effort=effective_effort,
+                team=effective_team,
+            )
             init = getattr(acp, "init_result", {}) or {}
             if not self._load_supported(init):
                 raise BatonError(
@@ -1520,6 +1676,7 @@ class BatonManager:
                 model=effective_model,
                 effort=effective_effort,
                 last_state=entry["last_state"],
+                team=effective_team,
             )
             session.setup_lock.acquire()
             lock_held = True
@@ -1713,6 +1870,8 @@ class BatonManager:
             request_id_raw = pmeta.get("codebuddy.ai/requestId")
         tid_raw = tool_call.get("toolCallId")
         tid = tid_raw if isinstance(tid_raw, str) and tid_raw else None
+        request_tool = hybrid.request_tool_name(params.get("_meta"), tool_call)
+        request_raw_input = tool_call.get("rawInput") if isinstance(tool_call, dict) else None
 
         with self.lock:
             session = self._acp_sessions.get(acp)
@@ -1736,7 +1895,16 @@ class BatonManager:
             if session is None or run is None or requested_sid != session.session_id:
                 self._log("permission request without matching active session: fail closed")
                 return {"outcome": {"outcome": "cancelled"}}
-            if self.config.approval_mode != "native":
+            if run.interrupt_request is not None:
+                # A permission request raced with a pending interrupt: do not
+                # let the replacement message be sent on uncertain state.
+                self._fail_pending_interrupt_locked(
+                    run,
+                    "interrupt_not_confirmed",
+                    "interrupt 等待确认期间出现权限请求，新消息未发送",
+                )
+            mode = self.config.approval_mode
+            if mode not in ("native", "hybrid"):
                 return self._reject_permission_locked(
                     run, session, merged, request_id_raw, info, reason="mode_reject"
                 )
@@ -1754,6 +1922,29 @@ class BatonManager:
                 return self._reject_permission_locked(
                     run, session, merged, request_id_raw, info, reason=detail_error or "details_missing"
                 )
+            if mode == "hybrid":
+                auto_ok, auto_reason = hybrid.evaluate_hybrid_auto(
+                    request_tool,
+                    request_raw_input if isinstance(request_raw_input, dict) else None,
+                    session.cwd,
+                )
+                if auto_ok:
+                    record = ApprovalRecord(
+                        request_id=request_id_raw,
+                        session_id=session.session_id,
+                        tool_call_id=details["tool_call_id"],
+                        title=details["operation"],
+                        kind=details.get("kind"),
+                        name=details.get("name"),
+                        options=info["summary"],
+                        decision="auto_allow_once",
+                        option_id=allow_id,
+                        reason=f"hybrid_auto:{auto_reason}",
+                        target=details["target"],
+                    )
+                    run.approvals.append(record)
+                    run.active_key = None
+                    return {"outcome": {"outcome": "selected", "optionId": allow_id}}
             spec = approval.build_dialog_spec(
                 cwd=details["cwd"],
                 operation=details["operation"],
@@ -1781,12 +1972,57 @@ class BatonManager:
             self.cond.notify_all()
 
         # Waiting for the human must not hold the manager lock.
-        try:
-            result = self.dialog_runner(spec, pending.cancel_event, self.config.approval_timeout_s)
-        except Exception:
+        used_elicitation = False
+        result: approval.ApprovalResult | None = None
+        if self.config.approval_mode == "hybrid" and self.elicitation_runner is not None:
+            try:
+                try:
+                    elicited = self.elicitation_runner(
+                        spec,
+                        pending.cancel_event,
+                        self.config.approval_timeout_s,
+                        run=run,
+                    )
+                except TypeError as exc:
+                    if "unexpected keyword argument 'run'" in str(exc):
+                        elicited = self.elicitation_runner(
+                            spec,
+                            pending.cancel_event,
+                            self.config.approval_timeout_s,
+                        )
+                    else:
+                        raise
+            except Exception:
+                used_elicitation = True
+                result = approval.ApprovalResult(False, "elicitation_failed")
+            else:
+                if elicited is not None:
+                    used_elicitation = True
+                    if isinstance(elicited, approval.ApprovalResult):
+                        result = elicited
+                    else:
+                        result = approval.ApprovalResult(False, "elicitation_failed")
+        if not used_elicitation:
+            try:
+                result = self.dialog_runner(
+                    spec, pending.cancel_event, self.config.approval_timeout_s
+                )
+            except Exception:
+                result = approval.ApprovalResult(False, "dialog_failed")
+            if not isinstance(result, approval.ApprovalResult):
+                result = approval.ApprovalResult(False, "dialog_failed")
+        if result is None:
             result = approval.ApprovalResult(False, "dialog_failed")
-        if not isinstance(result, approval.ApprovalResult):
-            result = approval.ApprovalResult(False, "dialog_failed")
+        if used_elicitation:
+            ctx = getattr(run, "client_context", None)
+            if (
+                not isinstance(ctx, dict)
+                or not ctx.get("active")
+                or ctx.get("tool") != "cb_dispatch"
+            ):
+                # The associated cb_dispatch tools/call ended (for example its
+                # wait_timeout fired) before this form finished -> expired.
+                result = approval.ApprovalResult(False, "elicitation_expired")
 
         with self.lock:
             invalid_reason: str | None = None
@@ -1826,9 +2062,27 @@ class BatonManager:
                 return {"outcome": {"outcome": "selected", "optionId": pending.allow_option_id}}
 
             reason = invalid_reason or result.reason or "dialog_failed"
+            if used_elicitation:
+                if reason == "dialog_timeout":
+                    reason = "elicitation_timeout"
+                elif reason == "dialog_cancelled":
+                    reason = "elicitation_cancelled"
+                elif (
+                    reason == "dialog_failed"
+                    and isinstance(result.reason, str)
+                    and result.reason.startswith("elicitation_")
+                ):
+                    reason = result.reason
             if result.allowed and result.reason != "user_allowed_once" and invalid_reason is None:
-                reason = "dialog_failed"
-            if reason in ("dialog_timeout", "dialog_cancelled", "cancelled", "expired"):
+                reason = "elicitation_failed" if used_elicitation else "dialog_failed"
+            if reason in (
+                "dialog_timeout",
+                "dialog_cancelled",
+                "elicitation_timeout",
+                "elicitation_cancelled",
+                "cancelled",
+                "expired",
+            ):
                 outcome = {"outcome": {"outcome": "cancelled"}}
                 option_id = None
                 decision = "cancelled"
@@ -1863,15 +2117,312 @@ class BatonManager:
             session = self._acp_sessions.pop(acp, None)
             if session is not None and session.acp is acp:
                 session.acp = None
+                cooldown = session.interrupt_cooldown
+                if cooldown is not None:
+                    self._clear_interrupt_cooldown_locked(session)
+                    pending_new = cooldown.new_run
+                    if pending_new.state == INTERRUPT_PENDING_STATE:
+                        self._finish_run(
+                            pending_new,
+                            "failed",
+                            "interrupt_not_confirmed",
+                            "冷却期间原会话 ACP 子进程已关闭，interrupt 新消息未发送",
+                        )
                 active = session.active_run
+                if active is not None and active.interrupt_request is not None:
+                    self._fail_pending_interrupt_locked(
+                        active,
+                        "interrupt_not_confirmed",
+                        "原会话 ACP 子进程已关闭，interrupt 新消息未发送",
+                    )
                 if active is not None and active.pending_approval is not None:
                     active.pending_approval.cancel_event.set()
+                if active is not None and active.state == "needs_input":
+                    self._finish_run(
+                        active,
+                        "failed",
+                        "acp_closed",
+                        "等待回答期间 ACP 子进程已关闭，无法继续同一会话",
+                    )
+                if active is not None and active.checks_running:
+                    active.cancel_event.set()
+                self._drop_queue_locked(
+                    session,
+                    "queue_cancelled",
+                    "ACP 子进程已关闭，排队任务已取消，不会自动执行",
+                )
                 if session.active_run is None or session.active_run.state in TERMINAL_STATES:
                     session.idle_since = time.monotonic()
             self.cond.notify_all()
 
+    # ---------------- queue / memory readback helpers ----------------
+    @staticmethod
+    def _normalize_mode(mode: Any) -> str | None:
+        if mode is None:
+            return None
+        if not isinstance(mode, str) or mode not in ("followup", "steer", "interrupt"):
+            raise BatonError(
+                "invalid_params",
+                "mode 必须是 followup、interrupt 或 steer（省略时保持旧行为）",
+            )
+        if mode == "steer":
+            raise BatonError(
+                "steer_unsupported",
+                "CodeBuddy ACP 桥不支持 steer：ACP 无法把消息插入正在执行的回合；"
+                "可改用 mode=followup 排队、mode=interrupt（显式 session_id 忙时取消并确认后发新消息，"
+                "不会回滚已发生操作），或省略 mode 等待会话空闲",
+            )
+        return mode
+
+    def _merge_effort_args(self, effort: Any, reasoning_effort: Any) -> str | None:
+        left = self._normalize_effort_arg(effort)
+        right = self._normalize_effort_arg(reasoning_effort)
+        if left is not None and right is not None and left != right:
+            raise BatonError(
+                "effort_conflict",
+                f"effort={left} 与 reasoning_effort={right} 冲突；请只提供一个或保持一致",
+            )
+        return left if left is not None else right
+
+    def _check_session_target(
+        self,
+        session: Session,
+        *,
+        cwd: Any,
+        ws_id: str | None,
+        model_arg: str | None,
+        effort_arg: str | None,
+        team_arg: bool | None = None,
+    ) -> None:
+        stored_cwd = self._resolve_cwd(session.cwd)
+        if cwd is not None:
+            resolved = self._resolve_cwd(cwd)
+            if resolved != stored_cwd or resolved != session.cwd:
+                raise BatonError("session_cwd_mismatch", "继续会话时 cwd 必须与原会话一致")
+        elif stored_cwd != session.cwd:
+            raise BatonError("root_not_allowed", "原会话目录解析后已不在白名单内")
+        if ws_id is not None:
+            owner = self._workspace_owner(Path(stored_cwd))
+            if owner is None or owner[0] != ws_id or session.workspace_id != ws_id:
+                raise BatonError("workspace_session_mismatch", "session_id 不属于指定 workspace_id")
+        effective_model = model_arg if model_arg is not None else session.model
+        effective_effort = effort_arg if effort_arg is not None else session.effort
+        self._validate_selection(effective_model, effective_effort)
+        if model_arg is not None and model_arg != session.model:
+            raise BatonError(
+                "session_model_mismatch",
+                f"会话已固定模型为 {session.model}，与请求 model={model_arg} 冲突；"
+                "不会复用错误模型，请新建会话或使用相同 model",
+            )
+        if effort_arg is not None and effort_arg != session.effort:
+            current_effort = session.effort if session.effort is not None else "默认(未设置)"
+            raise BatonError(
+                "session_effort_mismatch",
+                f"会话已固定强度为 {current_effort}，与请求 effort={effort_arg} 冲突；"
+                "不会复用错误强度，请新建会话或使用相同 effort",
+            )
+        if team_arg is not None and team_arg != session.team:
+            raise BatonError(
+                "session_team_mismatch",
+                f"会话已固定 team 模式为 {session.team}，与请求 team={team_arg} 冲突；"
+                "同一会话禁止混用 team/非 team 模式，请新建会话",
+            )
+
+    def _run_started_payload(
+        self, run: Run, session: Session, *, continued: bool
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "run_id": run.run_id,
+            "session_id": session.session_id,
+            "state": run.state,
+            "cwd": session.cwd,
+            "backend": session.backend,
+            "model": session.model,
+            "effort": session.effort,
+            "team": session.team,
+            "team_requested": session.team,
+            "team_guaranteed": False,
+            "continued": continued,
+            "continued_session": continued,
+            "interactive": run.interactive,
+        }
+        if run.checks:
+            out["checks_requested"] = list(run.checks)
+        if session.team:
+            out["team_note"] = (
+                "仅在新建 ACP 会话时请求官方 --swarm --subagent-permission-mode default；"
+                "只表示已请求，不保证实际组队、子代理创建或任务被拆分"
+            )
+        return out
+
+    def _enqueue_run(
+        self,
+        session: Session,
+        text: str,
+        *,
+        client_context: Any = None,
+        checks: list[str] | None = None,
+        interactive_enabled: bool = False,
+    ) -> dict[str, Any]:
+        with self.lock:
+            if self._shutting_down:
+                raise BatonError("shutting_down", "服务正在关闭")
+            current = session.active_run
+            if current is None or current.state in TERMINAL_STATES:
+                # The running turn ended between the busy check and this lock:
+                # this is now an ordinary follow-up on an idle session.
+                if session.acp is None or not session.acp.alive:
+                    raise BatonError("acp_not_running", "会话的 ACP 子进程未运行")
+                return self._start_run(
+                    session,
+                    text,
+                    continued=True,
+                    client_context=client_context,
+                    checks=checks,
+                    interactive_enabled=interactive_enabled,
+                )
+            if len(session.queue) >= MAX_QUEUED_RUNS:
+                raise BatonError(
+                    "queue_full",
+                    f"会话排队任务已达上限 {MAX_QUEUED_RUNS}；请等待或取消排队项",
+                )
+            run = Run(
+                self,
+                session,
+                len(text),
+                text,
+                checks=checks,
+                interactive_enabled=interactive_enabled,
+            )
+            run.client_context = client_context
+            session.queue.append(run)
+            self._runs[run.run_id] = run
+            self._prune_locked()
+            self.cond.notify_all()
+            out = self._run_started_payload(run, session, continued=True)
+            out["mode"] = "followup"
+            out["queued"] = True
+            out["queue_position"] = len(session.queue)
+            out["queued_behind"] = current.run_id
+            return out
+
+    def _mark_queued_cancelled_locked(
+        self, run: Run, error_code: str, message: str
+    ) -> None:
+        if run.state in TERMINAL_STATES:
+            return
+        run.cancel_requested = True
+        run.cancel_event.set()
+        run.state = "cancelled"
+        run.finished_at = time.monotonic()
+        run.finished_wall = time.time()
+        run.error_code = error_code
+        run.error_message = one_line(message, 500)
+        run.event.set()
+        self.cond.notify_all()
+
+    def _drop_queue_locked(
+        self, session: Session, error_code: str, message: str
+    ) -> list[str]:
+        removed: list[str] = []
+        while session.queue:
+            run = session.queue.pop(0)
+            if run.state in TERMINAL_STATES:
+                continue
+            self._mark_queued_cancelled_locked(run, error_code, message)
+            removed.append(run.run_id)
+        return removed
+
+    def _advance_queue_locked(self, session: Session) -> None:
+        while session.queue:
+            run = session.queue.pop(0)
+            if run.state in TERMINAL_STATES:
+                continue
+            if self._shutting_down or session.acp is None or not session.acp.alive:
+                reason = "会话不可继续（服务关闭或 ACP 子进程不可用），排队任务已取消"
+                self._mark_queued_cancelled_locked(run, "queue_cancelled", reason)
+                self._drop_queue_locked(session, "queue_cancelled", reason)
+                return
+            session.active_run = run
+            session.last_state = run.state
+            session.idle_since = None
+            session.last_used = time.monotonic()
+            try:
+                self._launch_run_worker_locked(run, run.prompt_text)
+            except Exception:
+                if run.timer is not None:
+                    run.timer.cancel()
+                run.timer = None
+                self._finish_run(run, "failed", "queue_start_failed", "无法启动排队任务")
+                self._drop_queue_locked(
+                    session, "queue_cancelled", "排队任务启动失败，后续排队任务已取消"
+                )
+            return
+
+    def _append_transcript_locked(self, session: Session, entry: dict[str, Any]) -> None:
+        session.transcript.append(entry)
+        if len(session.transcript) > MAX_TRANSCRIPT_MESSAGES:
+            del session.transcript[: len(session.transcript) - MAX_TRANSCRIPT_MESSAGES]
+
+    def _record_user_message_locked(self, run: Run, text: str) -> None:
+        clipped, truncated = _clip_text(text, MAX_SESSION_MESSAGE_CHARS)
+        entry: dict[str, Any] = {
+            "role": "user",
+            "time": _iso_utc(run.started_wall or time.time()),
+            "text": clipped,
+            "run_id": run.run_id,
+        }
+        if truncated:
+            entry["truncated"] = True
+        self._append_transcript_locked(run.session, entry)
+
+    @staticmethod
+    def _tool_names_locked(run: Run) -> list[str]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for item in run.tool_calls.values():
+            raw = item.get("name")
+            if not isinstance(raw, str) or not raw.strip():
+                raw = item.get("title")
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            name = one_line(raw.strip(), 80)
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+            if len(names) >= 32:
+                break
+        return names
+
+    def _record_assistant_message_locked(self, run: Run, state: str) -> None:
+        text, truncated, _total = run.get_text(MAX_SESSION_MESSAGE_CHARS)
+        tools = self._tool_names_locked(run)
+        if not text and not tools:
+            return
+        entry: dict[str, Any] = {
+            "role": "assistant",
+            "time": _iso_utc(run.finished_wall or time.time()),
+            "text": text,
+            "run_id": run.run_id,
+            "state": state,
+        }
+        if truncated:
+            entry["truncated"] = True
+        if tools:
+            entry["tools"] = tools
+        self._append_transcript_locked(run.session, entry)
+
     # ---------------- run lifecycle ----------------
-    def _start_run(self, session: Session, task: str, *, continued: bool) -> dict[str, Any]:
+    def _start_run(
+        self,
+        session: Session,
+        task: str,
+        *,
+        continued: bool,
+        client_context: Any = None,
+        checks: list[str] | None = None,
+        interactive_enabled: bool = False,
+    ) -> dict[str, Any]:
         with self.lock:
             if self._shutting_down:
                 raise BatonError("shutting_down", "服务正在关闭")
@@ -1880,7 +2431,15 @@ class BatonManager:
                 raise BatonError("session_busy", f"会话正在运行 run_id={current.run_id}")
             if session.acp is None or not session.acp.alive:
                 raise BatonError("acp_not_running", "会话的 ACP 子进程未运行")
-            run = Run(self, session, len(task))
+            run = Run(
+                self,
+                session,
+                len(task),
+                task,
+                checks=checks,
+                interactive_enabled=interactive_enabled,
+            )
+            run.client_context = client_context
             session.active_run = run
             session.last_state = run.state
             self._record_history(session)
@@ -1888,48 +2447,67 @@ class BatonManager:
             session.last_used = time.monotonic()
             self._runs[run.run_id] = run
             self._prune_locked()
-            timer = threading.Timer(self.config.run_timeout_s, self._on_run_timeout, args=(run,))
-            timer.daemon = True
-            run.timer = timer
-            timer.start()
-            worker = threading.Thread(
-                target=self._run_prompt, args=(run, task), name=f"cb-run-{run.run_id[-6:]}", daemon=True
-            )
-            run.worker = worker
-            worker.start()
-            return {
-                "run_id": run.run_id,
-                "session_id": session.session_id,
-                "state": run.state,
-                "cwd": session.cwd,
-                "backend": session.backend,
-                "model": session.model,
-                "effort": session.effort,
-                "continued": continued,
-                "continued_session": continued,
-            }
+            self._launch_run_worker_locked(run, task)
+            return self._run_started_payload(run, session, continued=continued)
 
-    def _run_prompt(self, run: Run, task: str) -> None:
+    def _launch_run_worker_locked(
+        self, run: Run, prompt_text: str, *, continuation: bool = False
+    ) -> None:
+        timer = threading.Timer(self.config.run_timeout_s, self._on_run_timeout, args=(run,))
+        timer.daemon = True
+        run.timer = timer
+        timer.start()
+        worker = threading.Thread(
+            target=self._run_prompt,
+            args=(run, prompt_text, continuation),
+            name=f"cb-run-{run.run_id[-6:]}",
+            daemon=True,
+        )
+        run.worker = worker
+        worker.start()
+
+    def _run_prompt(self, run: Run, task: str, continuation: bool = False) -> None:
+        acp_prompt = task
+        if run.interactive:
+            acp_prompt = interactive.build_task_prompt(
+                task, max_json_chars=self.config.max_question_chars
+            )
         with self.lock:
             if run.state in TERMINAL_STATES:
                 return
+            if run.cancel_requested:
+                self._finish_run(run, "cancelled", "cancelled", "任务已取消")
+                return
             run.state = "running"
-            run.started_at = time.monotonic()
+            if not continuation:
+                run.started_at = time.monotonic()
+                run.started_wall = time.time()
+                self._record_user_message_locked(run, task)
+            elif run.started_at is None:
+                run.started_at = time.monotonic()
+                run.started_wall = time.time()
             session = run.session
             session.last_state = "running"
             self._record_history(session)
             acp = session.acp
+            run.prompt_inflight = True
         if acp is None or not acp.alive:
+            with self.lock:
+                run.prompt_inflight = False
             self._finish_run(run, "failed", "acp_not_running", "ACP 子进程未运行")
             return
         try:
             result = acp.request(
                 "session/prompt",
-                {"sessionId": session.session_id, "prompt": [{"type": "text", "text": task}]},
+                {
+                    "sessionId": session.session_id,
+                    "prompt": [{"type": "text", "text": acp_prompt}],
+                },
                 timeout_s=self.config.run_timeout_s + max(2.0, self.config.kill_grace_s + 1.0),
             )
         except Exception as exc:
             with self.lock:
+                run.prompt_inflight = False
                 if run.state in TERMINAL_STATES:
                     return
                 if run.cancel_requested:
@@ -1954,18 +2532,41 @@ class BatonManager:
         stop_reason = result.get("stopReason") if isinstance(result, dict) else None
         if not isinstance(stop_reason, str):
             stop_reason = None
+        run_checks = False
         with self.lock:
+            run.prompt_inflight = False
             if run.state in TERMINAL_STATES:
                 return
             run.stop_reason = stop_reason
+            if run.interrupt_request is not None:
+                if (
+                    stop_reason == "cancelled"
+                    and not run.cancel_requested
+                    and not run.timeout_requested
+                    and not run.approval_rejected
+                ):
+                    if self._try_confirm_interrupt_locked(run):
+                        return
+                else:
+                    code = (
+                        "interrupt_timeout"
+                        if run.interrupt_timed_out or run.timeout_requested
+                        else "interrupt_not_confirmed"
+                    )
+                    self._fail_pending_interrupt_locked(
+                        run,
+                        code,
+                        f"原 prompt 结束状态为 {stop_reason or 'unknown'}，未确认 interrupt 取消，新消息未发送",
+                    )
             if run.cancel_requested or stop_reason == "cancelled":
                 self._finish_run(run, "cancelled", "cancelled", "任务已取消", stop_reason=stop_reason)
             elif run.approval_rejected:
-                approval_msg = (
-                    "本机审批未通过或已失效，工具未获授权"
-                    if self.config.approval_mode == "native"
-                    else "reject 模式明确拒绝审批；不会自动授权"
-                )
+                if self.config.approval_mode == "native":
+                    approval_msg = "本机审批未通过或已失效，工具未获授权"
+                elif self.config.approval_mode == "hybrid":
+                    approval_msg = "混合审批未获人工明确允许、已拒绝或已失效，工具未获授权"
+                else:
+                    approval_msg = "reject 模式明确拒绝审批；不会自动授权"
                 self._finish_run(
                     run,
                     "failed",
@@ -1974,7 +2575,60 @@ class BatonManager:
                     stop_reason=stop_reason,
                 )
             elif stop_reason == "end_turn":
-                self._finish_run(run, "completed", stop_reason=stop_reason)
+                if run.interactive:
+                    text, _truncated, _total = run.get_text(self.config.max_final_chars + 2000)
+                    try:
+                        text = interactive.strip_prompt_contract(
+                            text, max_json_chars=self.config.max_question_chars
+                        )
+                        question, cleaned = interactive.parse_question_block(
+                            text, max_json_chars=self.config.max_question_chars
+                        )
+                    except interactive.QuestionError as exc:
+                        self._finish_run(
+                            run, "failed", exc.code, exc.message, stop_reason=stop_reason
+                        )
+                    else:
+                        if question is not None:
+                            if run.interactive_rounds >= self.config.max_interactive_rounds:
+                                self._finish_run(
+                                    run,
+                                    "failed",
+                                    "interactive_round_limit",
+                                    f"交互式问答超过每任务 {self.config.max_interactive_rounds} 轮上限",
+                                    stop_reason=stop_reason,
+                                )
+                            else:
+                                run.interactive_rounds += 1
+                                qid = "q_" + uuid.uuid4().hex[:12]
+                                pending_q: dict[str, Any] = {
+                                    "id": qid,
+                                    **question,
+                                    "round": run.interactive_rounds,
+                                    "created_at": _iso_utc(time.time()),
+                                }
+                                run.pending_question = pending_q
+                                run.reset_text(cleaned)
+                                run.active_key = None
+                                run.state = "needs_input"
+                                session.last_state = "needs_input"
+                                if run.timer is not None:
+                                    run.timer.cancel()
+                                    run.timer = None
+                                self._record_history(session)
+                                self.cond.notify_all()
+                                return
+                if run.state not in TERMINAL_STATES:
+                    if run.checks:
+                        run.state = "running_checks"
+                        session.last_state = "running_checks"
+                        run.checks_running = True
+                        run.active_key = None
+                        self._record_history(session)
+                        self.cond.notify_all()
+                        run_checks = True
+                    else:
+                        self._finish_run(run, "completed", stop_reason=stop_reason)
             elif stop_reason == "refusal":
                 self._finish_run(run, "failed", "refusal", "ACP 拒绝继续", stop_reason=stop_reason)
             elif stop_reason in ("max_tokens", "max_turn_requests"):
@@ -1993,6 +2647,443 @@ class BatonManager:
                     f"未知 stopReason: {one_line(stop_reason, 80)}",
                     stop_reason=stop_reason,
                 )
+        if run_checks:
+            self._execute_checks(run)
+
+    def _launch_pending_interrupt_locked(self, old_run: Run, new_run: Run) -> None:
+        session = old_run.session
+        new_run.state = "running"
+        session.active_run = new_run
+        session.last_state = "running"
+        session.idle_since = None
+        session.last_used = time.monotonic()
+        self._record_history(session)
+        self._launch_run_worker_locked(new_run, new_run.prompt_text)
+        self.cond.notify_all()
+
+    def _try_confirm_interrupt_locked(self, run: Run) -> bool:
+        req = run.interrupt_request
+        if req is None:
+            return False
+        session = run.session
+        now = time.monotonic()
+        code: str | None = None
+        message = ""
+        if now > req.deadline:
+            code = "interrupt_timeout"
+            message = "等待原 prompt stopReason=cancelled 确认超时，新消息未发送"
+        elif self._shutting_down:
+            code = "interrupt_not_confirmed"
+            message = "服务正在关闭，interrupt 新消息未发送"
+        elif session.acp is None or not session.acp.alive:
+            code = "interrupt_not_confirmed"
+            message = "原会话 ACP 子进程已不可用，interrupt 新消息未发送"
+        elif (
+            session.active_run is not run
+            or run.pending_approval is not None
+            or run.pending_question is not None
+            or run.checks_running
+            or bool(session.queue)
+        ):
+            code = "interrupt_not_confirmed"
+            message = "会话状态已变化（审批/问答/检查/排队/活动任务），interrupt 新消息未发送"
+        elif (
+            req.target_run.state != INTERRUPT_PENDING_STATE
+            or req.target_run.cancel_requested
+        ):
+            code = "interrupt_not_confirmed"
+            message = "interrupt 请求已取消或失效，新消息未发送"
+        if code is not None:
+            self._fail_pending_interrupt_locked(run, code, message)
+            return False
+        run.interrupt_request = None
+        if req.timer is not None:
+            req.timer.cancel()
+            req.timer = None
+        new_run = req.target_run
+        self._finish_run(
+            run,
+            "cancelled",
+            "cancelled",
+            "任务已按 interrupt 请求取消",
+            stop_reason="cancelled",
+        )
+        if new_run.state == INTERRUPT_PENDING_STATE:
+            self._start_interrupt_cooldown_locked(session, run, new_run)
+        return True
+
+    def _start_interrupt_cooldown_locked(
+        self, session: Session, old_run: Run, new_run: Run
+    ) -> None:
+        token = "cd_" + uuid.uuid4().hex[:12]
+        deadline = time.monotonic() + INTERRUPT_COOLDOWN_S
+        cooldown = InterruptCooldown(
+            token=token,
+            old_run=old_run,
+            new_run=new_run,
+            session_id=session.session_id,
+            acp=session.acp,
+            deadline=deadline,
+        )
+        session.interrupt_cooldown = cooldown
+        old_run.interrupt_cooldown = cooldown
+        new_run.interrupt_cooldown = cooldown
+        # Keep the session busy while the pending replacement waits out the
+        # cancellation-sensing cooldown; never sleep while holding self.lock.
+        session.active_run = new_run
+        session.last_state = "running"
+        session.idle_since = None
+        session.last_used = time.monotonic()
+        self._record_history(session)
+        timer = threading.Timer(
+            max(0.0, deadline - time.monotonic()),
+            self._on_interrupt_cooldown_elapsed,
+            args=(session.session_id, token),
+        )
+        timer.daemon = True
+        cooldown.timer = timer
+        timer.start()
+        self.cond.notify_all()
+
+    def _clear_interrupt_cooldown_locked(
+        self, session: Session
+    ) -> InterruptCooldown | None:
+        cooldown = session.interrupt_cooldown
+        if cooldown is None:
+            return None
+        session.interrupt_cooldown = None
+        if cooldown.timer is not None:
+            cooldown.timer.cancel()
+            cooldown.timer = None
+        if cooldown.old_run.interrupt_cooldown is cooldown:
+            cooldown.old_run.interrupt_cooldown = None
+        if cooldown.new_run.interrupt_cooldown is cooldown:
+            cooldown.new_run.interrupt_cooldown = None
+        return cooldown
+
+    def _on_interrupt_cooldown_elapsed(self, session_id: str, token: str) -> None:
+        with self.lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return
+            cooldown = session.interrupt_cooldown
+            if cooldown is None or cooldown.token != token:
+                return
+            now = time.monotonic()
+            if now < cooldown.deadline:
+                timer = threading.Timer(
+                    max(0.0, cooldown.deadline - now),
+                    self._on_interrupt_cooldown_elapsed,
+                    args=(session_id, token),
+                )
+                timer.daemon = True
+                cooldown.timer = timer
+                timer.start()
+                return
+            self._clear_interrupt_cooldown_locked(session)
+            new_run = cooldown.new_run
+            if new_run.state in TERMINAL_STATES:
+                return
+            if new_run.cancel_requested or new_run.cancel_event.is_set():
+                self._finish_run(
+                    new_run, "cancelled", "cancelled", "interrupt 新消息已取消"
+                )
+                return
+            code: str | None = None
+            message = ""
+            cancelled = False
+            if self._shutting_down:
+                code = "server_shutdown"
+                message = "服务关闭，interrupt 新消息未发送"
+                cancelled = True
+            elif (
+                session.acp is None
+                or session.acp is not cooldown.acp
+                or not session.acp.alive
+            ):
+                code = "interrupt_not_confirmed"
+                message = "冷却期间原会话 ACP 子进程失效，interrupt 新消息未发送"
+            elif session.active_run is not new_run:
+                code = "interrupt_not_confirmed"
+                message = "冷却期间会话活动任务已变化，interrupt 新消息未发送"
+            elif session.queue:
+                code = "interrupt_not_confirmed"
+                message = "冷却期间会话出现排队消息，interrupt 新消息未发送"
+            elif (
+                new_run.pending_approval is not None
+                or new_run.pending_question is not None
+                or new_run.checks_running
+            ):
+                code = "interrupt_not_confirmed"
+                message = "冷却期间任务状态变化，interrupt 新消息未发送"
+            elif new_run.state != INTERRUPT_PENDING_STATE:
+                code = "interrupt_not_confirmed"
+                message = (
+                    f"冷却期间任务状态变为 {new_run.state}，interrupt 新消息未发送"
+                )
+            if code is not None:
+                if new_run.state == INTERRUPT_PENDING_STATE:
+                    if cancelled:
+                        self._finish_run(new_run, "cancelled", code, message)
+                    else:
+                        self._finish_run(new_run, "failed", code, message)
+                self.cond.notify_all()
+                return
+            self._launch_pending_interrupt_locked(cooldown.old_run, new_run)
+
+    def _fail_pending_interrupt_locked(
+        self, old_run: Run, code: str, message: str
+    ) -> None:
+        req = old_run.interrupt_request
+        if req is None:
+            return
+        old_run.interrupt_request = None
+        if req.timer is not None:
+            req.timer.cancel()
+            req.timer = None
+        new_run = req.target_run
+        if new_run.state == INTERRUPT_PENDING_STATE:
+            new_run.cancel_event.set()
+            self._finish_run(new_run, "failed", code, message)
+        self.cond.notify_all()
+
+    def _on_interrupt_timeout(self, run: Run, token: str) -> None:
+        with self.lock:
+            req = run.interrupt_request
+            if req is None or req.token != token:
+                return
+            if run.state in TERMINAL_STATES:
+                self._fail_pending_interrupt_locked(
+                    run, "interrupt_not_confirmed", "原任务已结束，interrupt 新消息未发送"
+                )
+                return
+            run.interrupt_timed_out = True
+            run.cancel_requested = True
+            run.cancel_event.set()
+            self._signal_pending_approval_locked(run)
+            self._fail_pending_interrupt_locked(
+                run,
+                "interrupt_timeout",
+                "等待原 prompt stopReason=cancelled 确认超时，新消息未发送",
+            )
+            acp = run.session.acp
+            session_id = run.session.session_id
+        if acp is not None and acp.alive:
+            acp.notify("session/cancel", {"sessionId": session_id})
+        if acp is not None:
+            acp.close(self.config.kill_grace_s)
+        with self.lock:
+            if run.state not in TERMINAL_STATES:
+                self._finish_run(
+                    run,
+                    "cancelled",
+                    "cancelled",
+                    "interrupt 取消确认超时，已取消原任务并终止子进程",
+                    stop_reason=run.stop_reason,
+                )
+
+    def _build_check_dialog_spec(self, command: str, cwd: str) -> approval.DialogSpec:
+        message = "\n".join(
+            [
+                "CodeBuddy Baton 请求执行一条项目检查命令。每条命令都必须单独人工确认，仅本次有效，不会记住授权。",
+                f"工作目录: {cwd}",
+                f"命令: {command}",
+                "风险: 这会在该项目中执行任意代码/项目脚本，可能修改文件、运行不受信任的代码或访问网络。",
+                "",
+                "只有点击“仅允许一次”才执行本条命令；拒绝、关闭、Esc、回车或超时都不会执行。",
+            ]
+        )
+        return approval.DialogSpec(title="codebuddy-baton 检查命令确认", message=message)
+
+    def _run_still_active_for_checks(self, run: Run) -> bool:
+        with self.lock:
+            session = run.session
+            return bool(
+                not self._shutting_down
+                and run.state == "running_checks"
+                and session.active_run is run
+                and not run.cancel_requested
+                and not run.timeout_requested
+                and not run.cancel_event.is_set()
+            )
+
+    def _checks_module(self) -> Any:
+        try:
+            from . import checks as checks_module
+        except Exception as exc:
+            raise BatonError(
+                "checks_unavailable",
+                f"检查模块 cb_baton.checks 不可用: {one_line(str(exc), 200)}",
+            )
+        return checks_module
+
+    def _parse_checks_arg(self, value: Any) -> list[str]:
+        if value is None:
+            return []
+        module = self._checks_module()
+        try:
+            parsed = module.parse_checks(value)
+        except BatonError:
+            raise
+        except Exception as exc:
+            raise BatonError(
+                "invalid_checks", f"checks 无效: {one_line(str(exc), 300)}"
+            )
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise BatonError("invalid_checks", "parse_checks 必须返回字符串数组")
+        return list(parsed)
+
+    def _execute_checks(self, run: Run) -> None:
+        commands = list(run.checks)
+        session = run.session
+        cwd = session.cwd
+        cancel_event = run.cancel_event
+        mode = self.config.approval_mode
+        results: list[dict[str, Any]] | None = None
+        error: tuple[str, str] | None = None
+        denied = False
+        if mode not in ("native", "hybrid"):
+            denied = True
+            results = [
+                {
+                    "command": command,
+                    "ok": False,
+                    "executed": False,
+                    "reason": "approval_mode_reject",
+                }
+                for command in commands
+            ]
+        else:
+            try:
+                module = self._checks_module()
+            except BatonError as exc:
+                error = (exc.code, exc.message)
+            else:
+                aborted = [False]
+
+                def authorize(command: str) -> bool:
+                    nonlocal denied
+                    if cancel_event.is_set():
+                        return False
+                    if aborted[0]:
+                        denied = True
+                        return False
+                    if not self._run_still_active_for_checks(run):
+                        if not cancel_event.is_set():
+                            denied = True
+                        return False
+                    if mode not in ("native", "hybrid"):
+                        denied = True
+                        return False
+                    try:
+                        spec = self._build_check_dialog_spec(str(command), cwd)
+                        outcome = self.dialog_runner(
+                            spec, cancel_event, self.config.approval_timeout_s
+                        )
+                    except Exception:
+                        outcome = approval.ApprovalResult(False, "dialog_failed")
+                    allowed = (
+                        isinstance(outcome, approval.ApprovalResult)
+                        and outcome.allowed
+                        and outcome.reason == "user_allowed_once"
+                    )
+                    if (
+                        not allowed
+                        or cancel_event.is_set()
+                        or not self._run_still_active_for_checks(run)
+                    ):
+                        aborted[0] = True
+                        if not cancel_event.is_set():
+                            denied = True
+                        return False
+                    return True
+
+                try:
+                    raw = module.run_checks(commands, cwd, cancel_event, authorize)
+                except Exception as exc:
+                    error = (
+                        "checks_error",
+                        f"run_checks 失败: {one_line(str(exc), 300)}",
+                    )
+                    raw = None
+                if raw is not None:
+                    if isinstance(raw, list) and all(
+                        isinstance(item, dict) and isinstance(item.get("ok"), bool)
+                        for item in raw
+                    ):
+                        results = [dict(item) for item in raw]
+                    else:
+                        error = (
+                            "checks_error",
+                            "run_checks 返回格式无效：必须是每项含布尔 ok 的数组",
+                        )
+        with self.lock:
+            run.checks_running = False
+            if results is not None:
+                run.checks_results = results
+            if run.state in TERMINAL_STATES:
+                return
+            if run.cancel_requested or run.cancel_event.is_set() or self._shutting_down:
+                if run.timeout_requested:
+                    self._finish_run(
+                        run,
+                        "timed_out",
+                        "run_timeout",
+                        f"任务超过 {self.config.run_timeout_s:g}s，已取消并清理子进程",
+                        stop_reason=run.stop_reason,
+                    )
+                else:
+                    self._finish_run(
+                        run,
+                        "cancelled",
+                        "cancelled",
+                        "任务已取消（检查阶段）",
+                        stop_reason=run.stop_reason,
+                    )
+                return
+            if error is not None:
+                self._finish_run(
+                    run, "failed", error[0], error[1], stop_reason=run.stop_reason
+                )
+                return
+            if denied:
+                self._finish_run(
+                    run,
+                    "failed",
+                    "checks_not_authorized",
+                    "检查命令未获得逐条原生人工确认，未执行或已中止",
+                    stop_reason=run.stop_reason,
+                )
+                return
+            if results is None or not results:
+                self._finish_run(
+                    run,
+                    "failed",
+                    "checks_error",
+                    "检查未返回有效结果，视为失败",
+                    stop_reason=run.stop_reason,
+                )
+                return
+            if any(not item.get("ok") for item in results):
+                failed = sum(1 for item in results if not item.get("ok"))
+                self._finish_run(
+                    run,
+                    "failed",
+                    "checks_failed",
+                    f"{failed}/{len(results)} 项检查未通过",
+                    stop_reason=run.stop_reason,
+                )
+                return
+            if len(results) != len(commands):
+                self._finish_run(
+                    run,
+                    "failed",
+                    "checks_error",
+                    "检查结果数量与请求不一致，视为失败",
+                    stop_reason=run.stop_reason,
+                )
+                return
+            self._finish_run(run, "completed", stop_reason=run.stop_reason)
 
     def _finish_run(
         self,
@@ -2004,28 +3095,64 @@ class BatonManager:
         stop_reason: str | None = None,
     ) -> bool:
         with self.lock:
+            session = run.session
+            cooldown = session.interrupt_cooldown
+            if cooldown is not None and cooldown.new_run is run:
+                self._clear_interrupt_cooldown_locked(session)
             if run.state in TERMINAL_STATES:
                 return False
-            self._signal_pending_approval_locked(run)
-            run.pending_approval = None
+            if run.interrupt_request is not None:
+                code = (
+                    "interrupt_timeout"
+                    if run.interrupt_timed_out or state == "timed_out" or run.timeout_requested
+                    else "interrupt_not_confirmed"
+                )
+                self._fail_pending_interrupt_locked(
+                    run,
+                    code,
+                    f"原任务以 {state} 结束（stopReason={stop_reason or run.stop_reason or 'unknown'}），"
+                    "未满足 interrupt 续发确认，新消息未发送",
+                )
+            if state != "completed":
+                run.cancel_event.set()
+            if run.timer is not None:
+                run.timer.cancel()
+                run.timer = None
+            was_active = session.active_run is run
+            if was_active:
+                self._signal_pending_approval_locked(run)
+                run.pending_approval = None
             run.state = state
-            run.session.last_state = state
-            self._record_history(run.session)
             run.finished_at = time.monotonic()
+            run.finished_wall = time.time()
             if stop_reason is not None:
                 run.stop_reason = stop_reason
             if error_code is not None:
                 run.error_code = error_code
                 run.error_message = one_line(error_message or error_code, 500)
-            session = run.session
-            if session.active_run is run:
-                session.active_run = None
-                session.idle_since = time.monotonic()
-                session.last_used = time.monotonic()
-            session.last_run_id = run.run_id
-            timer = run.timer
-            if timer is not None:
-                timer.cancel()
+            if was_active:
+                session.last_state = state
+                self._record_history(session)
+                if session.active_run is run:
+                    session.active_run = None
+                    session.idle_since = time.monotonic()
+                    session.last_used = time.monotonic()
+                session.last_run_id = run.run_id
+                self._record_assistant_message_locked(run, state)
+                timer = run.timer
+                if timer is not None:
+                    timer.cancel()
+                # Only a clean completion lets the next queued message run.
+                # Failure, cancellation, timeout, approval rejection and
+                # shutdown all drop the remaining queue without executing it.
+                if state == "completed":
+                    self._advance_queue_locked(session)
+                else:
+                    self._drop_queue_locked(
+                        session,
+                        "queue_cancelled",
+                        f"前置任务未成功完成（{state}），排队任务已取消，不会自动执行",
+                    )
             run.event.set()
             self.cond.notify_all()
             self._prune_locked()
@@ -2036,6 +3163,7 @@ class BatonManager:
             if run.state in TERMINAL_STATES:
                 return
             run.timeout_requested = True
+            run.cancel_event.set()
             self._signal_pending_approval_locked(run)
             acp = run.session.acp
             session_id = run.session.session_id
@@ -2053,6 +3181,99 @@ class BatonManager:
                 )
 
     # ---------------- public API ----------------
+    def _request_interrupt(
+        self,
+        session: Session,
+        text: str,
+        *,
+        checks: list[str] | None = None,
+        interactive_enabled: bool = False,
+        client_context: Any = None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            if self._shutting_down:
+                raise BatonError("shutting_down", "服务正在关闭")
+            current = session.active_run
+            if current is None or current.state in TERMINAL_STATES:
+                raise BatonError(
+                    "interrupt_unavailable",
+                    "会话当前不忙；mode=interrupt 只允许用于显式 session_id 且正在执行回合的忙会话",
+                )
+            if current.state != "running" or not current.prompt_inflight:
+                raise BatonError(
+                    "interrupt_unavailable",
+                    f"当前任务状态为 {current.state}（prompt 尚未在途或不在 running），"
+                    "审批、问答、检查、排队或取消阶段禁止 interrupt",
+                )
+            if current.pending_approval is not None or current.pending_question is not None:
+                raise BatonError(
+                    "interrupt_unavailable", "当前任务有待审批或待回答的问题，禁止 interrupt"
+                )
+            if current.checks_running:
+                raise BatonError("interrupt_unavailable", "当前任务正在执行检查，禁止 interrupt")
+            if session.queue:
+                raise BatonError(
+                    "interrupt_unavailable", "会话已有排队消息；请先等待或清空队列再 interrupt"
+                )
+            if current.interrupt_request is not None:
+                raise BatonError(
+                    "interrupt_unavailable", "已有 interrupt 请求正在等待原 prompt 确认"
+                )
+            if current.cancel_requested or current.timeout_requested:
+                raise BatonError(
+                    "interrupt_unavailable", "当前任务正在取消或超时处理中，禁止 interrupt"
+                )
+            acp = session.acp
+            if acp is None or not acp.alive:
+                raise BatonError(
+                    "interrupt_unavailable", "原会话 ACP 子进程未运行，无法请求 interrupt"
+                )
+            new_run = Run(
+                self,
+                session,
+                len(text),
+                text,
+                checks=checks,
+                interactive_enabled=interactive_enabled,
+                mode="interrupt",
+            )
+            new_run.state = INTERRUPT_PENDING_STATE
+            new_run.interrupt_of = current.run_id
+            new_run.client_context = client_context
+            self._runs[new_run.run_id] = new_run
+            self._prune_locked()
+            token = "int_" + uuid.uuid4().hex[:12]
+            deadline = time.monotonic() + max(0.05, self.config.cancel_grace_s)
+            req = InterruptRequest(token=token, target_run=new_run, deadline=deadline)
+            current.interrupt_request = req
+            timer = threading.Timer(
+                max(0.0, deadline - time.monotonic()),
+                self._on_interrupt_timeout,
+                args=(current, token),
+            )
+            timer.daemon = True
+            req.timer = timer
+            timer.start()
+            payload = self._run_started_payload(new_run, session, continued=True)
+            payload["state"] = INTERRUPT_PENDING_STATE
+            payload["mode"] = "interrupt"
+            payload["interrupt_requested"] = True
+            payload["interrupt_of"] = current.run_id
+            payload["queued"] = False
+            session_id = session.session_id
+            self.cond.notify_all()
+        sent = acp.notify("session/cancel", {"sessionId": session_id})
+        if not sent:
+            with self.lock:
+                req_now = current.interrupt_request
+                if req_now is not None and req_now.token == token:
+                    self._fail_pending_interrupt_locked(
+                        current,
+                        "interrupt_not_confirmed",
+                        "无法向原会话发送 session/cancel，interrupt 新消息未发送",
+                    )
+        return payload
+
     def _try_reuse_idle_session(
         self,
         workspace_id: str,
@@ -2060,6 +3281,10 @@ class BatonManager:
         text: str,
         model: str,
         effort: str | None,
+        team: bool = False,
+        client_context: Any = None,
+        checks: list[str] | None = None,
+        interactive_enabled: bool = False,
     ) -> dict[str, Any] | None:
         with self.lock:
             candidates = [
@@ -2069,6 +3294,7 @@ class BatonManager:
                 and session.cwd == target_cwd
                 and session.model == model
                 and session.effort == effort
+                and session.team == team
                 and (session.active_run is None or session.active_run.state in TERMINAL_STATES)
             ]
             candidates.sort(key=lambda session: (session.last_used, session.seq), reverse=True)
@@ -2097,14 +3323,21 @@ class BatonManager:
                     current = session.active_run
                     if current is not None and current.state not in TERMINAL_STATES:
                         continue
-                return self._start_run(session, text, continued=True)
+                return self._start_run(
+                    session,
+                    text,
+                    continued=True,
+                    client_context=client_context,
+                    checks=checks,
+                    interactive_enabled=interactive_enabled,
+                )
             finally:
                 session.setup_lock.release()
         return None
 
     def send(
         self,
-        task: Any,
+        task: Any = None,
         cwd: Any = None,
         session_id: Any = None,
         workspace_id: Any = None,
@@ -2112,13 +3345,38 @@ class BatonManager:
         workspace_name: Any = None,
         model: Any = None,
         effort: Any = None,
+        message: Any = None,
+        reasoning_effort: Any = None,
+        mode: Any = None,
+        team: Any = None,
+        checks: Any = None,
+        interactive: Any = None,
+        client_context: Any = None,
     ) -> dict[str, Any]:
         self._require_ready()
+        if message is not None:
+            if task is not None and task != message:
+                raise BatonError("conflicting_inputs", "task 与 message 不一致；请只提供一个")
+            if task is None:
+                task = message
         text = self._task_to_text(task)
+        normalized_mode = self._normalize_mode(mode)
+        if normalized_mode == "interrupt" and session_id is None:
+            raise BatonError(
+                "invalid_params",
+                "mode=interrupt 需要显式 session_id，且仅能用于正在执行回合的忙会话",
+            )
+        if team is not None and not isinstance(team, bool):
+            raise BatonError("invalid_params", "team 必须是布尔值")
+        if interactive is not None and not isinstance(interactive, bool):
+            raise BatonError("invalid_params", "interactive 必须是布尔值")
+        interactive_enabled = bool(interactive) if interactive is not None else False
+        checks_list = self._parse_checks_arg(checks)
+        team_new = bool(team) if team is not None else False
         if new_session is not None and not isinstance(new_session, bool):
             raise BatonError("invalid_params", "new_session 必须是布尔值")
         model_arg = self._normalize_model_arg(model)
-        effort_arg = self._normalize_effort_arg(effort)
+        effort_arg = self._merge_effort_args(effort, reasoning_effort)
         self._check_config_conflict(model_arg, effort_arg)
         desired_model: str | None = None
         desired_effort: str | None = None
@@ -2154,6 +3412,7 @@ class BatonManager:
                             ws_id=ws_id,
                             model_arg=model_arg,
                             effort_arg=effort_arg,
+                            team_arg=team,
                         )
                         if session is None:
                             raise BatonError(
@@ -2162,43 +3421,76 @@ class BatonManager:
                         lock_held_by_restore = True
             if not lock_held_by_restore:
                 if not session.setup_lock.acquire(blocking=False):
+                    with self.lock:
+                        current = session.active_run
+                        busy = current is not None and current.state not in TERMINAL_STATES
+                    if busy and normalized_mode == "followup":
+                        self._check_session_target(
+                            session,
+                            cwd=cwd,
+                            ws_id=ws_id,
+                            model_arg=model_arg,
+                            effort_arg=effort_arg,
+                            team_arg=team,
+                        )
+                        return self._enqueue_run(
+                            session,
+                            text,
+                            client_context=client_context,
+                            checks=checks_list,
+                            interactive_enabled=interactive_enabled,
+                        )
+                    if normalized_mode == "interrupt":
+                        raise BatonError(
+                            "interrupt_unavailable", "会话正在建立或恢复中，无法 interrupt"
+                        )
                     raise BatonError("session_busy", "会话正在建立或恢复中")
             try:
-                stored_cwd = self._resolve_cwd(session.cwd)
-                if cwd is not None:
-                    resolved = self._resolve_cwd(cwd)
-                    if resolved != stored_cwd or resolved != session.cwd:
-                        raise BatonError("session_cwd_mismatch", "继续会话时 cwd 必须与原会话一致")
-                elif stored_cwd != session.cwd:
-                    raise BatonError("root_not_allowed", "原会话目录解析后已不在白名单内")
-                if ws_id is not None:
-                    owner = self._workspace_owner(Path(stored_cwd))
-                    if owner is None or owner[0] != ws_id or session.workspace_id != ws_id:
-                        raise BatonError("workspace_session_mismatch", "session_id 不属于指定 workspace_id")
-                effective_model = model_arg if model_arg is not None else session.model
-                effective_effort = effort_arg if effort_arg is not None else session.effort
-                self._validate_selection(effective_model, effective_effort)
-                if model_arg is not None and model_arg != session.model:
-                    raise BatonError(
-                        "session_model_mismatch",
-                        f"会话已固定模型为 {session.model}，与请求 model={model_arg} 冲突；"
-                        "不会复用错误模型，请新建会话或使用相同 model",
-                    )
-                if effort_arg is not None and effort_arg != session.effort:
-                    current_effort = session.effort if session.effort is not None else "默认(未设置)"
-                    raise BatonError(
-                        "session_effort_mismatch",
-                        f"会话已固定强度为 {current_effort}，与请求 effort={effort_arg} 冲突；"
-                        "不会复用错误强度，请新建会话或使用相同 effort",
-                    )
+                self._check_session_target(
+                    session,
+                    cwd=cwd,
+                    ws_id=ws_id,
+                    model_arg=model_arg,
+                    effort_arg=effort_arg,
+                    team_arg=team,
+                )
                 with self.lock:
                     current = session.active_run
-                    if current is not None and current.state not in TERMINAL_STATES:
-                        raise BatonError("session_busy", f"会话正在运行 run_id={current.run_id}")
-                    need_resume = session.acp is None or not session.acp.alive
+                    busy = current is not None and current.state not in TERMINAL_STATES
+                if busy:
+                    if normalized_mode == "followup":
+                        return self._enqueue_run(
+                            session,
+                            text,
+                            client_context=client_context,
+                            checks=checks_list,
+                            interactive_enabled=interactive_enabled,
+                        )
+                    if normalized_mode == "interrupt":
+                        return self._request_interrupt(
+                            session,
+                            text,
+                            checks=checks_list,
+                            interactive_enabled=interactive_enabled,
+                            client_context=client_context,
+                        )
+                    raise BatonError("session_busy", f"会话正在运行 run_id={current.run_id}")
+                if normalized_mode == "interrupt":
+                    raise BatonError(
+                        "interrupt_unavailable",
+                        "会话当前不忙；mode=interrupt 只允许用于正在执行回合的忙会话",
+                    )
+                need_resume = session.acp is None or not session.acp.alive
                 if need_resume:
                     self._resume_session(session)
-                return self._start_run(session, text, continued=True)
+                return self._start_run(
+                    session,
+                    text,
+                    continued=True,
+                    client_context=client_context,
+                    checks=checks_list,
+                    interactive_enabled=interactive_enabled,
+                )
             finally:
                 session.setup_lock.release()
         if workspace_id is not None:
@@ -2208,12 +3500,31 @@ class BatonManager:
             if owner is None or owner[0] != ws_id:
                 raise BatonError("workspace_cwd_mismatch", "cwd 不在指定 workspace_id 对应的根目录内")
             if new_session is not True:
-                reused = self._try_reuse_idle_session(ws_id, target, text, desired_model, desired_effort)
+                reused = self._try_reuse_idle_session(
+                    ws_id,
+                    target,
+                    text,
+                    desired_model,
+                    desired_effort,
+                    team=team_new,
+                    client_context=client_context,
+                    checks=checks_list,
+                    interactive_enabled=interactive_enabled,
+                )
                 if reused is not None:
                     return reused
-            session = self._create_new_session(target, model=desired_model, effort=desired_effort)
+            session = self._create_new_session(
+                target, model=desired_model, effort=desired_effort, team=team_new
+            )
             try:
-                return self._start_run(session, text, continued=False)
+                return self._start_run(
+                    session,
+                    text,
+                    continued=False,
+                    client_context=client_context,
+                    checks=checks_list,
+                    interactive_enabled=interactive_enabled,
+                )
             finally:
                 session.setup_lock.release()
         if new_session is False:
@@ -2222,9 +3533,18 @@ class BatonManager:
                 "未指定 workspace_id 时没有复用目标，默认就是新建独立会话",
             )
         resolved = self._resolve_cwd(cwd)
-        session = self._create_new_session(resolved, model=desired_model, effort=desired_effort)
+        session = self._create_new_session(
+            resolved, model=desired_model, effort=desired_effort, team=team_new
+        )
         try:
-            return self._start_run(session, text, continued=False)
+            return self._start_run(
+                session,
+                text,
+                continued=False,
+                client_context=client_context,
+                checks=checks_list,
+                interactive_enabled=interactive_enabled,
+            )
         finally:
             session.setup_lock.release()
 
@@ -2291,6 +3611,7 @@ class BatonManager:
                     self._compact_run_locked(self._runs[r], self.config.max_final_chars)
                     for r in ids
                     if self._runs[r].state in TERMINAL_STATES
+                    or self._runs[r].state == "needs_input"
                 ]
                 if ended:
                     break
@@ -2307,7 +3628,7 @@ class BatonManager:
 
     def dispatch(
         self,
-        task: Any,
+        task: Any = None,
         cwd: Any = None,
         session_id: Any = None,
         workspace_id: Any = None,
@@ -2316,6 +3637,13 @@ class BatonManager:
         wait_timeout_s: Any = None,
         model: Any = None,
         effort: Any = None,
+        message: Any = None,
+        reasoning_effort: Any = None,
+        mode: Any = None,
+        team: Any = None,
+        checks: Any = None,
+        interactive: Any = None,
+        client_context: Any = None,
     ) -> dict[str, Any]:
         sent = self.send(
             task,
@@ -2326,24 +3654,35 @@ class BatonManager:
             workspace_name=workspace_name,
             model=model,
             effort=effort,
+            message=message,
+            reasoning_effort=reasoning_effort,
+            mode=mode,
+            team=team,
+            checks=checks,
+            interactive=interactive,
+            client_context=client_context,
         )
-        continued = bool(sent.get("continued_session"))
-        run_id = sent["run_id"]
-        timeout = self._clamp_timeout(wait_timeout_s)
-        result = self.wait(run_id=run_id, timeout_s=timeout)
-        if result["ended"]:
-            out = result["ended"][0]
-            out["wait_timed_out"] = False
+        try:
+            continued = bool(sent.get("continued_session"))
+            run_id = sent["run_id"]
+            timeout = self._clamp_timeout(wait_timeout_s)
+            result = self.wait(run_id=run_id, timeout_s=timeout)
+            if result["ended"]:
+                out = result["ended"][0]
+                out["wait_timed_out"] = False
+                out["continued_session"] = continued
+                return out
+            with self.lock:
+                run = self._runs.get(run_id)
+                if run is None:
+                    raise BatonError("run_not_found", f"未找到任务: {run_id}")
+                out = self._compact_run_locked(run, self.config.max_status_chars)
+            out["wait_timed_out"] = True
             out["continued_session"] = continued
             return out
-        with self.lock:
-            run = self._runs.get(run_id)
-            if run is None:
-                raise BatonError("run_not_found", f"未找到任务: {run_id}")
-            out = self._compact_run_locked(run, self.config.max_status_chars)
-        out["wait_timed_out"] = True
-        out["continued_session"] = continued
-        return out
+        finally:
+            if isinstance(client_context, dict):
+                client_context["active"] = False
 
     def status(self, run_id: Any = None, session_id: Any = None) -> dict[str, Any]:
         if run_id is not None and session_id is not None:
@@ -2368,13 +3707,33 @@ class BatonManager:
                 out: dict[str, Any] = {
                     "session_id": session.session_id,
                     "cwd": session.cwd,
+                    "title": session.title,
                     "backend": session.backend,
                     "model": session.model,
                     "effort": session.effort,
+                    "team": session.team,
+                    "team_requested": session.team,
+                    "team_guaranteed": False,
                     "child_alive": bool(session.acp is not None and session.acp.alive),
                     "active_run_id": session.active_run.run_id if session.active_run is not None else None,
                     "last_run_id": session.last_run_id,
+                    "queue_length": len(session.queue),
+                    "queued_runs": [
+                        {
+                            "run_id": queued.run_id,
+                            "state": queued.state,
+                            "queue_position": index + 1,
+                            "message_preview": queued.prompt_preview,
+                            "created_at": _iso_utc(queued.created_wall),
+                        }
+                        for index, queued in enumerate(session.queue)
+                    ],
                 }
+                if session.team:
+                    out["team_note"] = (
+                        "仅请求新 ACP 会话使用官方 --swarm --subagent-permission-mode default；"
+                        "不保证实际组队、子代理创建或任务拆分"
+                    )
                 if run is not None:
                     out["run"] = self._compact_run_locked(run, self.config.max_status_chars)
                 return out
@@ -2420,11 +3779,15 @@ class BatonManager:
         if not session.setup_lock.acquire(blocking=False):
             raise BatonError("session_busy", "会话正在建立或恢复中")
         try:
+            removed: list[str] = []
             with self.lock:
                 if session.active_run is not None and session.active_run.state not in TERMINAL_STATES:
                     active = session.active_run
                 else:
                     active = None
+                    removed = self._drop_queue_locked(
+                        session, "queue_cancelled", "会话取消，排队任务已丢弃"
+                    )
                     acp = session.acp
                     session.acp = None
                     if acp is not None:
@@ -2439,27 +3802,122 @@ class BatonManager:
                 if session.acp is None:
                     session.idle_since = time.monotonic()
                 child_alive = bool(session.acp is not None and session.acp.alive)
-            return {"session_id": session_id, "state": "idle", "closed": acp is not None, "child_alive": child_alive}
+            out = {
+                "session_id": session_id,
+                "state": "idle",
+                "closed": acp is not None,
+                "child_alive": child_alive,
+            }
+            if removed:
+                out["removed_from_queue"] = removed
+            return out
         finally:
             session.setup_lock.release()
 
     def _cancel_run(self, run: Run) -> dict[str, Any]:
+        removed: list[str] = []
+        requested_run = run
+        wait_run: Run | None = None
         with self.lock:
             if run.state in TERMINAL_STATES:
+                session = run.session
+                cooldown = session.interrupt_cooldown
+                if cooldown is not None and cooldown.old_run is run:
+                    self._clear_interrupt_cooldown_locked(session)
+                    pending_new = cooldown.new_run
+                    if pending_new.state == INTERRUPT_PENDING_STATE:
+                        pending_new.cancel_requested = True
+                        pending_new.cancel_event.set()
+                        self._finish_run(
+                            pending_new,
+                            "cancelled",
+                            "cancelled",
+                            "interrupt 新消息已取消",
+                        )
+                    return self._compact_run_locked(run, self.config.max_final_chars)
                 return self._compact_run_locked(run, self.config.max_final_chars)
-            run.cancel_requested = True
-            self._signal_pending_approval_locked(run)
-            acp = run.session.acp
-            session_id = run.session.session_id
+            session = run.session
+            if run.state == INTERRUPT_PENDING_STATE:
+                run.cancel_requested = True
+                run.cancel_event.set()
+                old = self._runs.get(run.interrupt_of) if run.interrupt_of else None
+                if old is not None and old.interrupt_request is not None:
+                    req = old.interrupt_request
+                    if req.target_run is run:
+                        old.interrupt_request = None
+                        if req.timer is not None:
+                            req.timer.cancel()
+                            req.timer = None
+                if run.state not in TERMINAL_STATES:
+                    self._finish_run(
+                        run, "cancelled", "cancelled", "interrupt 新消息已取消"
+                    )
+                if old is not None and old.state not in TERMINAL_STATES:
+                    old.cancel_requested = True
+                    old.cancel_event.set()
+                    self._signal_pending_approval_locked(old)
+                    removed = self._drop_queue_locked(
+                        session, "queue_cancelled", "任务已取消，排队任务已丢弃"
+                    )
+                    wait_run = old
+                    acp = session.acp
+                    session_id = session.session_id
+                else:
+                    out = self._compact_run_locked(run, self.config.max_final_chars)
+                    if removed:
+                        out["removed_from_queue"] = removed
+                    return out
+            elif run.state == "queued" and run in session.queue:
+                session.queue.remove(run)
+                self._mark_queued_cancelled_locked(run, "cancelled", "排队任务已取消")
+                return self._compact_run_locked(run, self.config.max_final_chars)
+            elif run.state == "needs_input":
+                run.cancel_requested = True
+                run.cancel_event.set()
+                run.pending_question = None
+                if run.timer is not None:
+                    run.timer.cancel()
+                    run.timer = None
+                removed = self._drop_queue_locked(
+                    session, "queue_cancelled", "任务已取消，排队任务已丢弃"
+                )
+                self._finish_run(run, "cancelled", "cancelled", "任务已取消")
+                out = self._compact_run_locked(run, self.config.max_final_chars)
+                if removed:
+                    out["removed_from_queue"] = removed
+                return out
+            else:
+                run.cancel_requested = True
+                run.cancel_event.set()
+                self._signal_pending_approval_locked(run)
+                removed = self._drop_queue_locked(
+                    session, "queue_cancelled", "任务已取消，排队任务已丢弃"
+                )
+                acp = session.acp
+                session_id = session.session_id
+                wait_run = run
+        if wait_run is None:
+            return self._compact_run_locked(requested_run, self.config.max_final_chars)
         if acp is not None and acp.alive:
             acp.notify("session/cancel", {"sessionId": session_id})
-        if not run.event.wait(self.config.cancel_grace_s):
+        if not wait_run.event.wait(self.config.cancel_grace_s):
             if acp is not None:
                 acp.close(self.config.kill_grace_s)
-            if not run.event.wait(max(0.2, self.config.kill_grace_s + 0.5)):
-                self._finish_run(run, "cancelled", "cancelled", "任务已取消；子进程已终止")
+            if not wait_run.event.wait(max(0.2, self.config.kill_grace_s + 0.5)):
+                self._finish_run(
+                    wait_run, "cancelled", "cancelled", "任务已取消；子进程已终止"
+                )
         with self.lock:
-            return self._compact_run_locked(run, self.config.max_final_chars)
+            check_worker = (
+                wait_run.worker if wait_run.checks_running else None
+            )
+        if check_worker is not None and check_worker is not threading.current_thread():
+            check_worker.join(timeout=max(1.0, self.config.kill_grace_s + 0.5))
+        with self.lock:
+            out = self._compact_run_locked(requested_run, self.config.max_final_chars)
+            if removed:
+                out["removed_from_queue"] = removed
+            return out
 
     def _compact_run_locked(self, run: Run, text_limit: int) -> dict[str, Any]:
         end = run.finished_at if run.finished_at is not None else time.monotonic()
@@ -2473,13 +3931,39 @@ class BatonManager:
             "backend": run.session.backend,
             "model": run.session.model,
             "effort": run.session.effort,
+            "team": run.session.team,
+            "team_requested": run.session.team,
+            "team_guaranteed": False,
+            "interactive": run.interactive,
             "elapsed_ms": max(0, int((end - start) * 1000)),
         }
+        if run.session.team:
+            out["team_note"] = (
+                "仅请求新 ACP 会话使用官方 --swarm --subagent-permission-mode default；"
+                "不保证实际组队、子代理创建或任务拆分"
+            )
+        if run.mode == "interrupt" or run.interrupt_of is not None:
+            out["mode"] = "interrupt"
+            if run.interrupt_of is not None:
+                out["interrupt_of"] = run.interrupt_of
+        if (
+            run.interrupt_cooldown is not None
+            and run.state == INTERRUPT_PENDING_STATE
+        ):
+            out["cooldown"] = True
+            out["cooldown_remaining_ms"] = max(
+                0, int((run.interrupt_cooldown.deadline - time.monotonic()) * 1000)
+            )
         if run.stop_reason is not None:
             out["stop_reason"] = run.stop_reason
         text, truncated, _original = run.get_text(text_limit)
         if terminal:
             out["final_text"] = text
+        elif run.state == "needs_input":
+            out["final_text"] = text
+            out["needs_input"] = "answer"
+            if run.pending_question is not None:
+                out["question"] = dict(run.pending_question)
         else:
             if text:
                 out["progress_text"] = text
@@ -2499,9 +3983,380 @@ class BatonManager:
                 out["approval_count"] = len(run.approvals)
         if run.usage is not None:
             out["usage"] = dict(run.usage)
+        if run.checks_results is not None:
+            out["checks"] = [dict(item) for item in run.checks_results]
+            out["checks_ok"] = bool(
+                run.checks_results and all(item.get("ok") is True for item in run.checks_results)
+            )
+        elif run.checks:
+            out["checks_requested"] = list(run.checks)
         if run.error_code is not None:
             out["error"] = {"code": run.error_code, "message": run.error_message or run.error_code}
         return out
+
+    # ---------------- memory readback / queued updates / display titles ----------------
+    def update_queued(
+        self, run_id: Any = None, action: Any = None, message: Any = None
+    ) -> dict[str, Any]:
+        if not isinstance(run_id, str) or not run_id:
+            raise BatonError("invalid_params", "run_id 必须是非空字符串")
+        if not isinstance(action, str) or action not in ("edit", "remove", "steer"):
+            raise BatonError("invalid_params", "action 必须是 edit、remove 或 steer")
+        if action == "steer":
+            raise BatonError(
+                "steer_unsupported",
+                "CodeBuddy ACP 桥不支持 steer：无法把排队消息插入正在执行的回合；"
+                "可改用 mode=interrupt 取消当前回合并确认后续发新消息，或等待/使用 followup；排队消息保持不变",
+            )
+        new_text: str | None = None
+        if action == "edit":
+            if not isinstance(message, str) or not message.strip():
+                raise BatonError("invalid_params", "action=edit 需要非空 message")
+            if len(message) > self.config.max_task_chars:
+                raise BatonError(
+                    "task_too_large",
+                    f"message 超过 {self.config.max_task_chars} 字符上限",
+                )
+            new_text = message
+        with self.lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise BatonError("run_not_found", f"未找到任务: {run_id}")
+            session = run.session
+            if run.state != "queued" or run not in session.queue:
+                raise BatonError(
+                    "run_not_queued",
+                    f"任务 {run_id} 当前状态为 {run.state}，只有排队中的任务可修改",
+                )
+            if action == "edit":
+                assert new_text is not None
+                run.prompt_text = new_text
+                run.prompt_preview = new_text[:200]
+                run.prompt_chars = len(new_text)
+                return {
+                    "run_id": run.run_id,
+                    "session_id": session.session_id,
+                    "state": run.state,
+                    "action": "edit",
+                    "message_preview": run.prompt_preview,
+                }
+            session.queue.remove(run)
+            self._mark_queued_cancelled_locked(run, "cancelled", "排队任务已移除")
+            out: dict[str, Any] = {
+                "run_id": run.run_id,
+                "session_id": session.session_id,
+                "state": run.state,
+                "action": "remove",
+            }
+            if run.error_code:
+                out["error"] = {"code": run.error_code, "message": run.error_message or run.error_code}
+            return out
+
+    def list_runs(self, session_id: Any = None, limit: Any = None) -> dict[str, Any]:
+        if limit is None:
+            lim = 10
+        else:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_RUN_LIST_LIMIT:
+                raise BatonError("invalid_params", f"limit 必须是 1..{MAX_RUN_LIST_LIMIT} 的整数")
+            lim = limit
+        if session_id is not None and (not isinstance(session_id, str) or not session_id):
+            raise BatonError("invalid_params", "session_id 必须是非空字符串")
+        rows: list[dict[str, Any]] = []
+        with self.lock:
+            for run in reversed(self._runs.values()):
+                if session_id is not None and run.session.session_id != session_id:
+                    continue
+                if len(rows) >= lim:
+                    break
+                row: dict[str, Any] = {
+                    "run_id": run.run_id,
+                    "session_id": run.session.session_id,
+                    "state": run.state,
+                    "created_at": _iso_utc(run.created_wall),
+                    "started_at": _iso_utc(run.started_wall),
+                    "finished_at": _iso_utc(run.finished_wall),
+                    "message_preview": run.prompt_preview,
+                }
+                if run.state == "queued" and run in run.session.queue:
+                    row["queue_position"] = run.session.queue.index(run) + 1
+                if run.state in TERMINAL_STATES:
+                    text, truncated, _total = run.get_text(self.config.max_status_chars)
+                    row["final_text"] = text
+                    if truncated:
+                        row["truncated"] = True
+                if run.error_code:
+                    row["error"] = {
+                        "code": run.error_code,
+                        "message": run.error_message or run.error_code,
+                    }
+                rows.append(row)
+        return {"runs": rows}
+
+    def read_session(self, session_id: Any, last: Any = None) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not session_id:
+            raise BatonError("invalid_params", "session_id 必须是非空字符串")
+        if last is None:
+            count = 10
+        else:
+            if (
+                isinstance(last, bool)
+                or not isinstance(last, int)
+                or last < 1
+                or last > MAX_SESSION_MESSAGE_LAST
+            ):
+                raise BatonError(
+                    "invalid_params",
+                    f"last 必须是 1..{MAX_SESSION_MESSAGE_LAST} 的整数",
+                )
+            count = last
+        with self.lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise BatonError(
+                    "session_not_found",
+                    f"未找到本进程内存中的会话: {session_id}（cb_read_session 只读内存，不读取磁盘历史）",
+                )
+            messages: list[dict[str, Any]] = []
+            for item in session.transcript[-count:]:
+                copied = dict(item)
+                if isinstance(copied.get("tools"), list):
+                    copied["tools"] = list(copied["tools"])
+                messages.append(copied)
+            return {
+                "session_id": session.session_id,
+                "workspace_id": session.workspace_id,
+                "cwd": session.cwd,
+                "title": session.title,
+                "model": session.model,
+                "effort": session.effort,
+                "in_memory": True,
+                "total_messages": len(session.transcript),
+                "text_limit": MAX_SESSION_MESSAGE_CHARS,
+                "messages": messages,
+            }
+
+    def answer(
+        self,
+        run_id: Any = None,
+        session_id: Any = None,
+        answer: Any = None,
+        option: Any = None,
+        text: Any = None,
+        question_id: Any = None,
+    ) -> dict[str, Any]:
+        if run_id is not None and session_id is not None:
+            raise BatonError("invalid_params", "不能同时提供 run_id 和 session_id")
+        if run_id is None and session_id is None:
+            raise BatonError("invalid_params", "需要提供 run_id 或 session_id")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id):
+            raise BatonError("invalid_params", "run_id 必须是非空字符串")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id):
+            raise BatonError("invalid_params", "session_id 必须是非空字符串")
+        if question_id is not None and (
+            not isinstance(question_id, str) or not question_id
+        ):
+            raise BatonError("invalid_params", "question_id 必须是非空字符串")
+        with self.lock:
+            if run_id is not None:
+                run = self._runs.get(run_id)
+                if run is None:
+                    raise BatonError("run_not_found", f"未找到任务: {run_id}")
+                session = run.session
+            else:
+                session = self._sessions.get(session_id)
+                if session is None:
+                    raise BatonError(
+                        "session_not_found",
+                        f"未找到本进程内存中的会话: {session_id}",
+                    )
+                run = session.active_run
+                if run is None and session.last_run_id is not None:
+                    last = self._runs.get(session.last_run_id)
+                    if last is not None and last.state == "needs_input":
+                        run = last
+                if run is None:
+                    raise BatonError(
+                        "no_pending_question", "会话当前没有等待回答的问题"
+                    )
+            if (
+                run.state != "needs_input"
+                or session.active_run is not run
+                or run.pending_question is None
+            ):
+                raise BatonError(
+                    "no_pending_question",
+                    f"任务当前状态为 {run.state}，没有当前待回答问题；"
+                    "cb_answer 只提交当前问题的选项或文字，不能用于审批",
+                )
+            question = run.pending_question
+            if question_id is not None and question_id != question.get("id"):
+                raise BatonError(
+                    "question_mismatch",
+                    "question_id 不是当前问题；过期问题或已取消任务的回答不会被提交",
+                )
+            try:
+                resolved = interactive.resolve_answer(
+                    question, answer=answer, option=option, text=text
+                )
+            except interactive.QuestionError as exc:
+                raise BatonError(exc.code, exc.message)
+            acp = session.acp
+            if acp is None or not acp.alive:
+                self._finish_run(
+                    run,
+                    "failed",
+                    "acp_not_running",
+                    "ACP 子进程未运行，无法在同一会话继续回答",
+                )
+                raise BatonError(
+                    "acp_not_running", "ACP 子进程未运行，无法在同一会话继续回答"
+                )
+            run.pending_question = None
+            continuation_prompt = interactive.build_answer_prompt(question, resolved)
+            self._record_user_message_locked(run, "[回答] " + resolved["display"])
+            run.reset_text()
+            run.state = "running"
+            session.last_state = "running"
+            self._record_history(session)
+            if run.timer is not None:
+                run.timer.cancel()
+                run.timer = None
+            try:
+                self._launch_run_worker_locked(
+                    run, continuation_prompt, continuation=True
+                )
+            except Exception:
+                self._finish_run(
+                    run, "failed", "internal_error", "无法启动回答续跑线程"
+                )
+                raise BatonError("internal_error", "无法启动回答续跑线程")
+            self.cond.notify_all()
+            return {
+                "run_id": run.run_id,
+                "session_id": session.session_id,
+                "state": run.state,
+                "question_id": question.get("id"),
+                "answered": resolved,
+                "submitted": True,
+                "continued": True,
+                "continued_session": True,
+                "interactive": True,
+            }
+
+    def session_activity(self, session_id: Any) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not session_id:
+            raise BatonError("invalid_params", "session_id 必须是非空字符串")
+        with self.lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise BatonError("session_not_found", f"未找到本进程内存中的会话: {session_id}")
+            active = session.active_run
+            if active is not None and active.state in TERMINAL_STATES:
+                active = None
+            bridge_runs: list[dict[str, Any]] = []
+            if active is not None:
+                bridge_runs.append(
+                    {
+                        "run_id": active.run_id,
+                        "state": active.state,
+                        "in_conversation": active.started_at is not None,
+                    }
+                )
+            for queued in session.queue:
+                if queued.state in TERMINAL_STATES:
+                    continue
+                bridge_runs.append(
+                    {"run_id": queued.run_id, "state": queued.state, "in_conversation": False}
+                )
+            out: dict[str, Any] = {
+                "session_id": session.session_id,
+                "busy": bool(bridge_runs),
+                "state": active.state if active is not None else ("queued" if bridge_runs else "idle"),
+                "active_run_id": active.run_id if active is not None else None,
+                "queue_length": len(session.queue),
+                "queued_runs": [
+                    {
+                        "run_id": queued.run_id,
+                        "state": queued.state,
+                        "queue_position": index + 1,
+                        "message_preview": queued.prompt_preview,
+                        "created_at": _iso_utc(queued.created_wall),
+                    }
+                    for index, queued in enumerate(session.queue)
+                ],
+                "bridge_runs": bridge_runs,
+                "child_alive": bool(session.acp is not None and session.acp.alive),
+                "cwd": session.cwd,
+                "title": session.title,
+                "team": session.team,
+                "team_requested": session.team,
+                "team_guaranteed": False,
+            }
+            if session.team:
+                out["team_note"] = (
+                    "仅请求新 ACP 会话使用官方 --swarm --subagent-permission-mode default；"
+                    "不保证实际组队、子代理创建或任务拆分"
+                )
+            if active is not None and active.pending_approval is not None:
+                out["pending_approval"] = active.pending_approval.compact_status()
+            return out
+
+    def rename_session(self, session_id: Any, title: Any) -> dict[str, Any]:
+        if not isinstance(session_id, str) or not session_id:
+            raise BatonError("invalid_params", "session_id 必须是非空字符串")
+        new_title = _validate_display_title(title)
+        with self.lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise BatonError(
+                    "session_not_found",
+                    f"未找到本进程内存中的会话: {session_id}（重命名仅支持内存中的会话）",
+                )
+            session.title = new_title
+        return {"session_id": session_id, "title": new_title, "memory_only": True}
+
+    def rename_workspace(
+        self, title: Any = None, workspace_id: Any = None, path: Any = None
+    ) -> dict[str, Any]:
+        new_title = _validate_display_title(title)
+        wid: str | None = None
+        if workspace_id is not None:
+            if not isinstance(workspace_id, str) or not workspace_id:
+                raise BatonError("invalid_params", "workspace_id 必须是非空字符串")
+            wid, _root = self._workspace_by_id(workspace_id)
+        elif path is not None:
+            if not isinstance(path, str) or not path.strip() or "\x00" in path:
+                raise BatonError("invalid_params", "path 必须是工作区目录的非空绝对路径")
+            candidate = Path(path)
+            if not candidate.is_absolute():
+                raise BatonError("invalid_params", "path 必须是绝对路径")
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                raise BatonError("workspace_not_found", f"未找到工作区: {path}")
+            self._discover_workspace_home()
+            with self._workspace_lock:
+                for candidate_id, item in self._workspaces.items():
+                    if item["path"] == str(resolved):
+                        wid = candidate_id
+                        break
+            if wid is None:
+                raise BatonError("workspace_not_found", f"未找到工作区: {path}")
+        else:
+            raise BatonError("invalid_params", "需要提供 workspace_id 或 path")
+        with self._workspace_lock:
+            item = self._workspaces.get(wid)
+            if item is None:
+                raise BatonError("workspace_not_found", f"未找到 workspace_id: {wid}")
+            item["title"] = new_title
+            return {
+                "id": wid,
+                "workspace_id": wid,
+                "path": item["path"],
+                "title": new_title,
+                "name": item["name"],
+                "memory_only": True,
+            }
 
     # ---------------- health / cleanup ----------------
     def _probe_backend(self) -> dict[str, Any]:
@@ -2607,6 +4462,16 @@ class BatonManager:
         home_ok = self.config.workspace_home is not None and self.config.workspace_home_error is None
         config_ok = not self.config.errors and (self.config.roots_error is None or home_ok)
         backend = self.config.backend
+        approval_mode = self.config.approval_mode
+        client_caps = self._client_capabilities_snapshot()
+        is_hybrid = approval_mode == "hybrid"
+        manual_channel = (
+            "reject"
+            if approval_mode == "reject"
+            else "native"
+            if approval_mode == "native"
+            else "elicitation_for_active_cb_dispatch_else_native"
+        )
         result: dict[str, Any] = {
             "ok": False,
             "ready_for_send": False,
@@ -2657,11 +4522,31 @@ class BatonManager:
                 "max_sessions": MAX_HISTORY_SESSIONS,
             },
             "approval": {
-                "mode": self.config.approval_mode,
+                "mode": approval_mode,
                 "auto_approve": False,
-                "forwarding": self.config.approval_mode == "native",
+                "auto_approve_safe_documents": is_hybrid,
+                "forwarding": approval_mode in ("native", "hybrid"),
                 "persistent": False,
                 "default": "reject",
+                "manual_channel": manual_channel,
+                "policy": {
+                    "hybrid": is_hybrid,
+                    "auto_allow_safe_read_documents": is_hybrid,
+                    "auto_allow_new_small_write_documents": is_hybrid,
+                    "allowed_document_extensions": [".txt", ".md", ".rst"] if is_hybrid else [],
+                    "manual_review_required": approval_mode in ("native", "hybrid"),
+                },
+                "client_capabilities": {
+                    "initialized": client_caps["initialized"],
+                    "elicitation": client_caps["form_elicitation"],
+                    "elicitation_declared": client_caps["elicitation_declared"],
+                    "form": client_caps["form_elicitation"],
+                    "form_elicitation": client_caps["form_elicitation"],
+                },
+                "client": {
+                    "initialized": client_caps["initialized"],
+                    "form_elicitation": client_caps["form_elicitation"],
+                },
             },
             "limits": {
                 "approval_timeout_s": self.config.approval_timeout_s,
@@ -2671,6 +4556,8 @@ class BatonManager:
                 "wait_max_s": self.config.wait_max_s,
                 "idle_ttl_s": self.config.idle_ttl_s,
                 "max_final_chars": self.config.max_final_chars,
+                "max_interactive_rounds": self.config.max_interactive_rounds,
+                "max_question_chars": self.config.max_question_chars,
             },
         }
         if self.config.roots_error:
@@ -2721,7 +4608,11 @@ class BatonManager:
                     break
                 run = self._runs[run_id]
                 if run.state in TERMINAL_STATES:
-                    still_referenced = any(s.last_run_id == run_id for s in self._sessions.values())
+                    still_referenced = any(
+                        s.last_run_id == run_id
+                        or any(queued.run_id == run_id for queued in s.queue)
+                        for s in self._sessions.values()
+                    )
                     if not still_referenced:
                         self._runs.pop(run_id, None)
         if len(self._sessions) > MAX_SESSIONS * 2:
@@ -2729,7 +4620,7 @@ class BatonManager:
                 if len(self._sessions) <= MAX_SESSIONS * 2:
                     break
                 session = self._sessions[sid]
-                if session.active_run is None and session.acp is None:
+                if session.active_run is None and session.acp is None and not session.queue:
                     self._sessions.pop(sid, None)
                     self._release_history_lock_for_session(sid)
 
@@ -2743,6 +4634,7 @@ class BatonManager:
                     s
                     for s in self._sessions.values()
                     if s.acp is not None
+                    and not s.queue
                     and (s.active_run is None or s.active_run.state in TERMINAL_STATES)
                     and s.idle_since is not None
                     and now - s.idle_since >= self.config.idle_ttl_s
@@ -2774,10 +4666,27 @@ class BatonManager:
         self._shutting_down = True
         self._stop_event.set()
         with self.lock:
-            active_runs = [r for r in self._runs.values() if r.state not in TERMINAL_STATES]
-            for run in active_runs:
-                run.cancel_requested = True
-                self._finish_run(run, "cancelled", "server_shutdown", "MCP 服务关闭，任务已取消")
+            wait_workers = []
+            for session in self._sessions.values():
+                self._drop_queue_locked(
+                    session, "server_shutdown", "MCP 服务关闭，排队任务已取消"
+                )
+                active = session.active_run
+                if active is not None and active.state not in TERMINAL_STATES:
+                    if active.checks_running and active.worker is not None:
+                        wait_workers.append(active.worker)
+                    active.cancel_requested = True
+                    active.cancel_event.set()
+                    self._finish_run(
+                        active, "cancelled", "server_shutdown", "MCP 服务关闭，任务已取消"
+                    )
+            for run in self._runs.values():
+                if run.state not in TERMINAL_STATES:
+                    run.cancel_requested = True
+                    run.cancel_event.set()
+                    self._finish_run(
+                        run, "cancelled", "server_shutdown", "MCP 服务关闭，任务已取消"
+                    )
             acps = []
             for session in self._sessions.values():
                 acp = session.acp
@@ -2790,6 +4699,10 @@ class BatonManager:
                 acp.close(self.config.kill_grace_s)
             except Exception:
                 pass
+        current_thread = threading.current_thread()
+        for worker in wait_workers:
+            if worker is not current_thread and worker.is_alive():
+                worker.join(timeout=max(1.0, self.config.kill_grace_s + 0.5))
         reaper = self._reaper
         if reaper is not threading.current_thread():
             reaper.join(timeout=0.3)

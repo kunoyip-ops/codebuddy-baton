@@ -1,5 +1,7 @@
 # CodeBuddy Baton 源码可见许可 1.0
 
+适用版本：自 v0.2.0-beta.2 起随附本许可的版本。插件、安装器、MCP 桥接服务及随附文档均在本许可范围内。企业可自行部署供内部团队使用。将本软件改名、封装为插件或通过网络提供功能，不免除第 4 条规定的商业授权义务。
+
 仅在权利人将本条款作为许可随特定版本发布时，本条款才适用于该版本中其有权许可的代码和文档（“本软件”）。第三方组件适用各自许可。此前依 Apache-2.0 授予的权利不受影响，包括对 v0.2.0-beta.1 的授权。
 
 1. **内部使用。** 在遵守本许可的前提下，权利人授予你全球、非独占、免许可费的权利，允许个人及组织为自身工作（含经营活动）运行、复制、研究和修改本软件。员工及受保密义务约束的承包商可仅为该组织使用内部副本。仅内部使用的修改无需公开。
@@ -9,6 +11,8 @@
 5. **其他。** 未明确授予的权利由权利人保留。不得暗示官方背书。本许可不授予商标权。违反条款时本许可授予你的权利终止。在适用法律允许的最大范围内，软件按现状提供，不提供担保，权利人不对因使用软件产生的损失负责。商业授权可通过项目维护者联系权利人。中英文有差异时以中文为准。
 
 # CodeBuddy Baton Source-Available License 1.0
+
+Scope: v0.2.0-beta.2 and subsequent versions distributed with these terms. The plugin, installer, MCP bridge and accompanying documentation are covered. Internal team deployments are permitted. Rebranding, plugin packaging or network delivery does not remove the commercial permission requirements in section 4.
 
 These terms apply only when the rights holder distributes a specific version under them, and only to code and documentation they may license (the Software). Third-party components retain their own licenses. Prior Apache-2.0 grants, including those for v0.2.0-beta.1, remain unaffected.
 

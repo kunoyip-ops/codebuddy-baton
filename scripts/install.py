@@ -42,14 +42,17 @@ except ModuleNotFoundError:  # pragma: no cover - only on Python < 3.11
     tomllib = None  # type: ignore[assignment]
 
 
-TARGET_VERSION = "0.2.0-beta.1"
+TARGET_VERSION = "0.2.0-beta.2"
 MIN_PYTHON = (3, 11)
 PROJECT_NAME = "codebuddy-baton"
 SERVER_NAME = "codebuddy-baton"
 META_NAME = "meta.json"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 DEFAULT_APPROVAL = "native"
-APPROVAL_CHOICES = ("native", "reject")
+APPROVAL_CHOICES = ("native", "reject", "hybrid")
+# Higher rank means stricter approval protection.  Updates without an explicit
+# --approval must never silently weaken an existing setting.
+APPROVAL_PROTECTION_RANK = {"hybrid": 1, "native": 2, "reject": 3}
 CLI_NPM_PACKAGE = "@tencent-ai/codebuddy-code"
 MANAGED_BEGIN = f"# >>> {PROJECT_NAME} installer managed block >>>"
 MANAGED_END = f"# <<< {PROJECT_NAME} installer managed block <<<"
@@ -1101,7 +1104,37 @@ def _validate_model_approval(model: str, approval: str) -> None:
     if not model or len(model) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in model):
         raise InstallError("--model 必须是非空且不含控制字符的模型名")
     if approval not in APPROVAL_CHOICES:
-        raise InstallError("--approval 必须是 native 或 reject")
+        raise InstallError("--approval 必须是 native、reject 或 hybrid")
+
+
+def _stricter_approval(a: str | None, b: str | None) -> str | None:
+    """Return the stricter of two valid approval modes (reject > native > hybrid)."""
+    valid = [mode for mode in (a, b) if mode in APPROVAL_PROTECTION_RANK]
+    if not valid:
+        return None
+    return max(valid, key=lambda mode: APPROVAL_PROTECTION_RANK[mode])
+
+
+def _registered_approval(config_path: Path) -> str | None:
+    """Read the approval mode from an existing managed registration, if any."""
+    try:
+        text = _read_config_text(config_path)
+        if text is None or not text.strip():
+            return None
+        parsed = _parse_toml_text(text, str(config_path))
+        server = _existing_server(parsed, str(config_path))
+        if not server_is_ours(server):
+            return None
+        env = server.get("env") if isinstance(server, dict) else None
+        if not isinstance(env, dict):
+            return None
+        value = env.get("CB_BATON_APPROVAL")
+        if not isinstance(value, str):
+            return None
+        mode = value.strip().lower()
+        return mode if mode in APPROVAL_CHOICES else None
+    except InstallError:
+        return None
 
 
 def _validate_layout(settings: Settings, env: Mapping[str, str]) -> None:
@@ -1170,7 +1203,11 @@ def _resolve_install_settings(args: argparse.Namespace, env: Mapping[str, str]) 
     workspace_home = _expand_path(ws_raw) if ws_raw else (data_dir / "workspaces")
     codex_config = pick("codex_config", "CB_BATON_CODEX_CONFIG", defaults["codex_config"])
     model = (getattr(args, "model", None) or DEFAULT_MODEL).strip()
-    approval = (getattr(args, "approval", None) or DEFAULT_APPROVAL).strip().lower()
+    approval = (
+        getattr(args, "approval", None)
+        or env.get("CB_BATON_APPROVAL")
+        or DEFAULT_APPROVAL
+    ).strip().lower()
     _validate_model_approval(model, approval)
     settings = Settings(
         install_dir=install_dir,
@@ -2060,7 +2097,7 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
             old_p = _expand_path(str(old_meta.get(key, "")))
             if given_p != old_p:
                 raise InstallError(f"update 不更改{label}；请保持原位置，或先 uninstall 再 install。")
-    for key in ("install_dir", "bin_dir", "data_dir", "workspace_home", "codex_config", "python", "model", "approval"):
+    for key in ("install_dir", "bin_dir", "data_dir", "workspace_home", "codex_config", "python", "model"):
         if not isinstance(old_meta.get(key), str) or not old_meta.get(key):
             raise InstallError(f"安装记录缺少字段 {key}，无法更新；请先重新运行 install。")
     if _expand_path(old_meta["install_dir"]) != install_dir:
@@ -2079,6 +2116,31 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
             "确认降级请加 --allow-downgrade。"
         )
 
+    codex_opt = getattr(args, "codex", None)
+    codex_enabled = bool(old_meta.get("codex_registered", False)) if codex_opt is None else bool(codex_opt)
+
+    if getattr(args, "approval", None):
+        resolved_approval = args.approval
+    else:
+        recorded_approval = old_meta.get("approval")
+        if isinstance(recorded_approval, str) and recorded_approval.strip():
+            recorded_approval = recorded_approval.strip().lower()
+            if recorded_approval not in APPROVAL_CHOICES:
+                raise InstallError(
+                    f"安装记录中的审批模式无效：{recorded_approval!r}；"
+                    "请使用 --approval 明确指定或重新运行 install。"
+                )
+        else:
+            recorded_approval = None
+        registered_approval = (
+            _registered_approval(_expand_path(old_meta["codex_config"]))
+            if codex_enabled else None
+        )
+        resolved_approval = (
+            _stricter_approval(recorded_approval, registered_approval)
+            or DEFAULT_APPROVAL
+        )
+
     settings = Settings(
         install_dir=install_dir,
         bin_dir=_expand_path(old_meta["bin_dir"]),
@@ -2086,15 +2148,12 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         workspace_home=_expand_path(old_meta["workspace_home"]),
         codex_config=_expand_path(old_meta["codex_config"]),
         model=(getattr(args, "model", None) or old_meta["model"]).strip(),
-        approval=(getattr(args, "approval", None) or old_meta["approval"]).strip().lower(),
+        approval=resolved_approval.strip().lower(),
         cli_path=None,
         python=_python_executable(),
     )
     _validate_model_approval(settings.model, settings.approval)
     _validate_layout(settings, env)
-
-    codex_opt = getattr(args, "codex", None)
-    codex_enabled = bool(old_meta.get("codex_registered", False)) if codex_opt is None else bool(codex_opt)
     warnings: list[str] = []
     if getattr(args, "cli", None):
         probe = validate_cli(args.cli)
@@ -2511,7 +2570,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_install)
     p_install.add_argument("--source", metavar="DIR", help="本地发布包/源码目录（默认：本安装器所在发布包的根目录）")
     p_install.add_argument("--model", metavar="MODEL", default=None, help=f"默认模型（默认：{DEFAULT_MODEL}，不写 CB_BATON_MODEL；选择非默认模型会写入 CB_BATON_MODEL 强制锁定）")
-    p_install.add_argument("--approval", metavar="MODE", default=None, help=f"CB_BATON_APPROVAL（默认：{DEFAULT_APPROVAL}；可选 native/reject）")
+    p_install.add_argument("--approval", metavar="MODE", default=None, help=f"CB_BATON_APPROVAL（默认：{DEFAULT_APPROVAL}；可选 native/reject/hybrid）")
     _add_cli_consent(p_install)
     _add_codex_toggle(p_install, "注册 Codex MCP（install 默认）", "不修改 Codex 配置", None)
     p_install.add_argument("--force", action="store_true", help="明确覆盖非本安装器管理的同名 Codex server / 安装目录 / 启动器（会先备份）")
@@ -2520,7 +2579,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_update)
     p_update.add_argument("--source", metavar="DIR", help="新发布包目录（默认：本安装器所在发布包根目录；仅本地目录）")
     p_update.add_argument("--model", metavar="MODEL", default=None, help=f"覆盖默认模型（{DEFAULT_MODEL} 解除锁定；非默认值写入 CB_BATON_MODEL 强制锁定）")
-    p_update.add_argument("--approval", metavar="MODE", default=None, help="覆盖 CB_BATON_APPROVAL（native/reject）")
+    p_update.add_argument("--approval", metavar="MODE", default=None, help="覆盖 CB_BATON_APPROVAL（native/reject/hybrid；不传时保留已有审批模式，不降低保护）")
     p_update.add_argument("--allow-downgrade", action="store_true", help="允许安装比现有版本更旧的发布包")
     _add_cli_consent(p_update)
     _add_codex_toggle(p_update, "确保注册 Codex MCP", "跳过 Codex 配置修改", None)

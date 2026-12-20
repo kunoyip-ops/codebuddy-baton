@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 from cb_baton.config import load_config  # noqa: E402
 from cb_baton import __version__ as CB_VERSION  # noqa: E402
 from cb_baton.history import HistoryError, HistoryStore  # noqa: E402
+from cb_baton.hybrid import evaluate_hybrid_auto, request_tool_name  # noqa: E402
 from cb_baton.models import parse_cli_help  # noqa: E402
 
 EXPECTED_TOOLS = {
@@ -38,6 +39,8 @@ EXPECTED_TOOLS = {
     "cb_wait",
     "cb_status",
     "cb_cancel",
+    "cb_read_session",
+    "cb_call",
 }
 
 
@@ -111,6 +114,9 @@ class McpClient:
         self._next_id = 0
         self._write_lock = threading.Lock()
         self._closed = False
+        self.elicitation_handler = None
+        self.elicitation_requests: list[dict[str, Any]] = []
+        self._elicit_threads: list[threading.Thread] = []
         self.proc = subprocess.Popen(
             server_cmd or [sys.executable, str(ROOT / "bin" / "codebuddy-baton")],
             cwd=str(ROOT),
@@ -138,6 +144,20 @@ class McpClient:
                 msg = json.loads(line)
             except ValueError:
                 continue
+            if isinstance(msg, dict) and isinstance(msg.get("method"), str):
+                if msg.get("method") == "elicitation/create":
+                    handler = self.elicitation_handler
+                    with self._cond:
+                        self.elicitation_requests.append(msg)
+                        self._cond.notify_all()
+                    thread = threading.Thread(
+                        target=self._handle_elicitation,
+                        args=(msg, handler),
+                        daemon=True,
+                    )
+                    self._elicit_threads.append(thread)
+                    thread.start()
+                continue
             if isinstance(msg, dict) and "id" in msg:
                 with self._cond:
                     self._responses[msg["id"]] = msg
@@ -152,6 +172,55 @@ class McpClient:
             self.stderr_lines.append(line.rstrip())
             if len(self.stderr_lines) > 200:
                 del self.stderr_lines[:50]
+
+    def _send_raw(self, obj: dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        with self._write_lock:
+            try:
+                self.proc.stdin.write(
+                    json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+                )
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def _handle_elicitation(self, msg: dict[str, Any], handler: Any) -> None:
+        if not callable(handler):
+            self._send_raw(
+                {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"action": "cancel"}}
+            )
+            return
+        try:
+            result = handler(msg)
+        except Exception:
+            self._send_raw(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id"),
+                    "error": {"code": -32603, "message": "test elicitation handler error"},
+                }
+            )
+            return
+        if result is None:
+            return
+        if isinstance(result, dict) and "__error__" in result:
+            self._send_raw(
+                {"jsonrpc": "2.0", "id": msg.get("id"), "error": result["__error__"]}
+            )
+        else:
+            self._send_raw({"jsonrpc": "2.0", "id": msg.get("id"), "result": result})
+
+    def wait_elicitation(self, count: int = 1, timeout: float = 5.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while len(self.elicitation_requests) < count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._closed:
+                    raise AssertionError(
+                        f"elicitation request {count} did not arrive (have {len(self.elicitation_requests)})"
+                    )
+                self._cond.wait(min(remaining, 0.1))
+            return self.elicitation_requests[count - 1]
 
     def _send(self, obj: dict[str, Any]) -> int:
         assert self.proc.stdin is not None
@@ -199,12 +268,12 @@ class McpClient:
         payload = json.loads(result["content"][0]["text"])
         return payload, bool(result.get("isError"))
 
-    def initialize(self) -> dict[str, Any]:
+    def initialize(self, capabilities: dict[str, Any] | None = None) -> dict[str, Any]:
         result = self.request(
             "initialize",
             {
                 "protocolVersion": "2024-11-05",
-                "capabilities": {},
+                "capabilities": capabilities if capabilities is not None else {},
                 "clientInfo": {"name": "unittest", "version": "1.0"},
             },
         )
@@ -227,6 +296,8 @@ class McpClient:
         finally:
             self._stdout_thread.join(timeout=1.0)
             self._stderr_thread.join(timeout=1.0)
+            for thread in self._elicit_threads:
+                thread.join(timeout=0.2)
             for stream in (self.proc.stdout, self.proc.stderr):
                 try:
                     if stream is not None:
@@ -243,7 +314,7 @@ class McpMockTests(unittest.TestCase):
             init = client.initialize()
             self.assertEqual(init["protocolVersion"], "2024-11-05")
             self.assertEqual(init["serverInfo"]["name"], "codebuddy-baton")
-            self.assertEqual(init["serverInfo"]["version"], "0.2.0-beta.1")
+            self.assertEqual(init["serverInfo"]["version"], "0.2.0-beta.2")
             self.assertIn("cb_dispatch", init["instructions"])
             self.assertIn("cb_list_models", init["instructions"])
             tools = client.request("tools/list", {})
@@ -975,6 +1046,524 @@ class NativeApprovalMockTests(unittest.TestCase):
                 client.close()
 
 
+class HybridApprovalTests(unittest.TestCase):
+    def _start(
+        self,
+        control_dir: Path,
+        *,
+        extra_env: dict[str, str] | None = None,
+        dialog_mode: str = "deny",
+        approval_timeout: str = "5",
+        approval_mode: str = "hybrid",
+    ) -> tuple[McpClient, dict[str, Path]]:
+        files = {
+            name: control_dir / f"{name}.txt"
+            for name in ("release", "capture", "count", "marker")
+        }
+        env = {
+            "CB_BATON_APPROVAL": approval_mode,
+            "CB_BATON_APPROVAL_TIMEOUT_S": approval_timeout,
+            "CB_TEST_DIALOG_MODE": dialog_mode,
+            "CB_TEST_DIALOG_RELEASE": str(files["release"]),
+            "CB_TEST_DIALOG_CAPTURE": str(files["capture"]),
+            "CB_TEST_DIALOG_COUNT": str(files["count"]),
+            "CB_TEST_DIALOG_MARKER": str(files["marker"]),
+        }
+        if extra_env:
+            env.update(extra_env)
+        client = McpClient(
+            env,
+            server_cmd=[sys.executable, str(ROOT / "tests" / "fake_dialog_server.py")],
+        )
+        return client, files
+
+    @staticmethod
+    def _line_count(path: Path) -> int:
+        if not path.exists():
+            return 0
+        return len([line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()])
+
+    @staticmethod
+    def _captures(path: Path) -> list[dict[str, Any]]:
+        if not path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_hybrid_auto_allows_safe_read_and_new_small_write(self) -> None:
+        capabilities = {"elicitation": {"form": {}}}
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(
+                Path(control),
+                extra_env={
+                    "CB_MOCK_PERMISSION_TOOL": "Read",
+                    "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/safe.md"}
+                    ),
+                },
+            )
+            try:
+                client.initialize(capabilities)
+                (client.project / "safe.md").write_text("ordinary docs\n", encoding="utf-8")
+                payload, is_error = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] safe read", "wait_timeout_s": 5},
+                )
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "auto_allow_once")
+                self.assertIn("safe_read_document", payload["approval"]["reason"])
+                self.assertEqual(payload["approval"]["option_id"], "allow-once")
+                self.assertEqual(self._line_count(files["count"]), 0)
+                self.assertEqual(client.elicitation_requests, [])
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertEqual(health["approval"]["mode"], "hybrid")
+                self.assertEqual(health["approval"]["manual_channel"], "elicitation_for_active_cb_dispatch_else_native")
+                self.assertTrue(health["approval"]["policy"]["hybrid"])
+                self.assertTrue(health["approval"]["policy"]["auto_allow_safe_read_documents"])
+                self.assertTrue(
+                    health["approval"]["policy"]["auto_allow_new_small_write_documents"]
+                )
+                self.assertFalse(health["approval"]["auto_approve"])
+                self.assertTrue(health["approval"]["forwarding"])
+                self.assertTrue(
+                    health["approval"]["client_capabilities"]["form_elicitation"]
+                )
+                self.assertTrue(health["approval"]["client_capabilities"]["elicitation"])
+            finally:
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(
+                Path(control),
+                extra_env={
+                    "CB_MOCK_PERMISSION_TOOL": "Write",
+                    "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/new-doc.md", "content": "new small text"}
+                    ),
+                },
+            )
+            try:
+                client.initialize(capabilities)
+                self.assertFalse((client.project / "new-doc.md").exists())
+                payload, is_error = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] safe new write", "wait_timeout_s": 5},
+                )
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "auto_allow_once")
+                self.assertIn("new_safe_document", payload["approval"]["reason"])
+                self.assertEqual(self._line_count(files["count"]), 0)
+                self.assertEqual(client.elicitation_requests, [])
+            finally:
+                client.close()
+
+        # _meta may be carried on params instead of toolCall in real ACP.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(
+                Path(control),
+                extra_env={
+                    "CB_MOCK_PERMISSION_TOOL": "Read",
+                    "CB_MOCK_PERMISSION_META_STYLE": "params",
+                    "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/README.md"}
+                    ),
+                },
+            )
+            try:
+                client.initialize(capabilities)
+                payload, is_error = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] params meta read", "wait_timeout_s": 5},
+                )
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "auto_allow_once")
+                self.assertEqual(self._line_count(files["count"]), 0)
+                self.assertEqual(client.elicitation_requests, [])
+            finally:
+                client.close()
+
+    def test_hybrid_high_risk_goes_to_elicitation_and_requires_explicit_confirm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(
+                Path(control),
+                extra_env={
+                    "CB_MOCK_PERMISSION_TOOL": "Read",
+                    "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/.hidden.md"}
+                    ),
+                },
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / ".hidden.md").write_text("hidden\n", encoding="utf-8")
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                payload, is_error = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] hidden manual", "wait_timeout_s": 5},
+                )
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(payload["approval"]["reason"], "user_allowed_once")
+                self.assertEqual(self._line_count(files["count"]), 0)
+                self.assertEqual(len(client.elicitation_requests), 1)
+                request = client.wait_elicitation()
+                self.assertEqual(request["method"], "elicitation/create")
+                params = request["params"]
+                message = params["message"]
+                self.assertIn(f"工作目录: {client.project}", message)
+                self.assertIn("操作: Read", message)
+                self.assertIn(f"目标: {client.project / '.hidden.md'}", message)
+                self.assertIn("参数:", message)
+                self.assertIn(".hidden.md", message)
+                schema = params["requestedSchema"]
+                self.assertEqual(schema["type"], "object")
+                self.assertEqual(schema["properties"]["allow_once"]["type"], "boolean")
+                self.assertEqual(schema["required"], ["allow_once"])
+            finally:
+                client.close()
+
+    def test_hybrid_reject_cancel_timeout_error_never_fallback_to_native(self) -> None:
+        cases: list[tuple[str, Any, str, str, str, str]] = [
+            (
+                "decline",
+                lambda request: {"action": "decline"},
+                "failed",
+                "approval_required",
+                "reject",
+                "elicitation_declined",
+            ),
+            (
+                "accept_false",
+                lambda request: {"action": "accept", "content": {"allow_once": False}},
+                "failed",
+                "approval_required",
+                "reject",
+                "elicitation_rejected",
+            ),
+            (
+                "accept_empty",
+                lambda request: {"action": "accept", "content": {}},
+                "failed",
+                "approval_required",
+                "reject",
+                "elicitation_rejected",
+            ),
+            (
+                "accept_alias",
+                lambda request: {"action": "accept", "content": {"confirm": True}},
+                "failed",
+                "approval_required",
+                "reject",
+                "elicitation_rejected",
+            ),
+            (
+                "accept_extra_key",
+                lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True, "extra": True},
+                },
+                "failed",
+                "approval_required",
+                "reject",
+                "elicitation_rejected",
+            ),
+            (
+                "accept_nonbool",
+                lambda request: {"action": "accept", "content": {"allow_once": 1}},
+                "failed",
+                "approval_required",
+                "reject",
+                "elicitation_rejected",
+            ),
+            (
+                "client_cancel",
+                lambda request: {"action": "cancel"},
+                "failed",
+                "approval_required",
+                "cancelled",
+                "elicitation_cancelled",
+            ),
+            (
+                "error",
+                lambda request: {
+                    "__error__": {"code": -32603, "message": "client failure"}
+                },
+                "failed",
+                "approval_required",
+                "reject",
+                "elicitation_failed",
+            ),
+            (
+                "timeout",
+                lambda request: None,
+                "failed",
+                "approval_required",
+                "cancelled",
+                "elicitation_timeout",
+            ),
+        ]
+        for name, handler, expected_state, expected_code, expected_decision, expected_reason in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(
+                prefix="cb-baton-hybrid-"
+            ) as control:
+                client, files = self._start(
+                    Path(control),
+                    approval_timeout="0.3" if name == "timeout" else "5",
+                )
+                try:
+                    client.initialize({"elicitation": {"form": {}}})
+                    client.elicitation_handler = handler
+                    started = time.monotonic()
+                    payload, is_error = client.call_tool(
+                        "cb_dispatch",
+                        {"task": "[permission-write] high risk", "wait_timeout_s": 5},
+                    )
+                    elapsed = time.monotonic() - started
+                    self.assertFalse(is_error, payload)
+                    self.assertEqual(payload["state"], expected_state, name)
+                    self.assertEqual(payload["error"]["code"], expected_code, name)
+                    self.assertEqual(payload["approval"]["decision"], expected_decision, name)
+                    self.assertIn(expected_reason, payload["approval"]["reason"], name)
+                    self.assertEqual(self._line_count(files["count"]), 0, name)
+                    self.assertEqual(len(client.elicitation_requests), 1, name)
+                    if name == "timeout":
+                        self.assertLess(elapsed, 3.0)
+                    health, _ = client.call_tool("cb_health", {"probe": False})
+                    self.assertEqual(health["active_runs"], 0)
+                finally:
+                    client.close()
+
+    def test_hybrid_run_cancel_while_waiting_for_elicitation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(Path(control), approval_timeout="10")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                release = threading.Event()
+
+                def blocking_handler(request: dict[str, Any]) -> dict[str, Any]:
+                    release.wait(5.0)
+                    return {"action": "accept", "content": {"allow_once": True}}
+
+                client.elicitation_handler = blocking_handler
+                result_box: dict[str, Any] = {}
+
+                def run_dispatch() -> None:
+                    result_box["value"] = client.call_tool(
+                        "cb_dispatch",
+                        {"task": "[permission-write] cancel while waiting", "wait_timeout_s": 10},
+                        timeout=15.0,
+                    )
+
+                worker = threading.Thread(target=run_dispatch, daemon=True)
+                worker.start()
+                client.wait_elicitation(timeout=5.0)
+                status, _ = client.call_tool("cb_status", {})
+                active = status["active_runs"]
+                self.assertEqual(len(active), 1)
+                run_id = active[0]["run_id"]
+                cancelled, cancel_err = client.call_tool("cb_cancel", {"run_id": run_id})
+                self.assertFalse(cancel_err, cancelled)
+                release.set()
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+                payload, is_error = result_box["value"]
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "cancelled")
+                self.assertEqual(payload["error"]["code"], "cancelled")
+                self.assertEqual(self._line_count(files["count"]), 0)
+                self.assertEqual(len(client.elicitation_requests), 1)
+            finally:
+                client.close()
+
+    def test_hybrid_elicitation_expires_when_cb_dispatch_times_out(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(Path(control), approval_timeout="5")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                release = threading.Event()
+                requested = threading.Event()
+
+                def late_accept_handler(request: dict[str, Any]) -> dict[str, Any]:
+                    requested.set()
+                    release.wait(5.0)
+                    return {"action": "accept", "content": {"allow_once": True}}
+
+                client.elicitation_handler = late_accept_handler
+                box: dict[str, Any] = {}
+
+                def run_dispatch() -> None:
+                    box["value"] = client.call_tool(
+                        "cb_dispatch",
+                        {
+                            "task": "[permission-write] expires on dispatch timeout",
+                            "wait_timeout_s": 0.8,
+                        },
+                        timeout=10.0,
+                    )
+
+                worker = threading.Thread(target=run_dispatch, daemon=True)
+                worker.start()
+                client.wait_elicitation(timeout=5.0)
+                self.assertTrue(requested.wait(timeout=1.0))
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+                payload, is_error = box["value"]
+                self.assertFalse(is_error, payload)
+                self.assertTrue(payload["wait_timed_out"], payload)
+                self.assertEqual(payload["state"], "waiting_approval")
+                run_id = payload["run_id"]
+
+                # The user accepts the form only after cb_dispatch has timed
+                # out.  The expired form must never allow the tool.
+                release.set()
+                waited, wait_err = client.call_tool(
+                    "cb_wait", {"run_id": run_id, "timeout_s": 5}
+                )
+                self.assertFalse(wait_err, waited)
+                self.assertFalse(waited["timed_out"])
+                ended = waited["ended"][0]
+                self.assertEqual(ended["state"], "failed")
+                self.assertEqual(ended["error"]["code"], "approval_required")
+                self.assertEqual(ended["approval"]["decision"], "reject")
+                self.assertIn("elicitation_expired", ended["approval"]["reason"])
+                self.assertNotIn("allow-executed", ended.get("final_text", ""))
+                self.assertEqual(self._line_count(files["count"]), 0)
+                self.assertEqual(len(client.elicitation_requests), 1)
+            finally:
+                client.close()
+
+    def test_hybrid_native_fallback_and_existing_modes_preserved(self) -> None:
+        # No client form capability: native dialog fallback keeps working.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(Path(control), dialog_mode="allow")
+            try:
+                client.initialize()
+                payload, is_error = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-write] unsupported client", "wait_timeout_s": 5},
+                )
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(self._line_count(files["count"]), 1)
+                captures = self._captures(files["capture"])
+                self.assertEqual(len(captures), 1)
+                self.assertIn("操作: Write", captures[0]["message"])
+                self.assertEqual(client.elicitation_requests, [])
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertFalse(
+                    health["approval"]["client_capabilities"]["form_elicitation"]
+                )
+            finally:
+                client.close()
+
+        # Client supports form elicitation but uses async cb_send (no active
+        # associated cb_dispatch tools/call): also native fallback.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(Path(control), dialog_mode="allow")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                sent, send_err = client.call_tool(
+                    "cb_send", {"task": "[permission-write] async fallback"}
+                )
+                self.assertFalse(send_err, sent)
+                waited, wait_err = client.call_tool(
+                    "cb_wait", {"run_id": sent["run_id"], "timeout_s": 5}
+                )
+                self.assertFalse(wait_err, waited)
+                self.assertEqual(waited["ended"][0]["state"], "completed")
+                self.assertEqual(self._line_count(files["count"]), 1)
+                self.assertEqual(client.elicitation_requests, [])
+            finally:
+                client.close()
+
+        # native and reject modes are preserved unchanged.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(
+                Path(control), approval_mode="native", dialog_mode="allow"
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                payload, is_error = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-write] native still native", "wait_timeout_s": 5},
+                )
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(self._line_count(files["count"]), 1)
+                self.assertEqual(client.elicitation_requests, [])
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertEqual(health["approval"]["mode"], "native")
+                self.assertTrue(health["approval"]["forwarding"])
+                self.assertFalse(health["approval"]["policy"]["hybrid"])
+            finally:
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-") as control:
+            client, files = self._start(
+                Path(control),
+                approval_mode="reject",
+                dialog_mode="allow",
+                extra_env={
+                    "CB_MOCK_PERMISSION_TOOL": "Read",
+                    "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/safe.md"}
+                    ),
+                },
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "safe.md").write_text("safe\n", encoding="utf-8")
+                payload, is_error = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] reject no auto", "wait_timeout_s": 5},
+                )
+                self.assertFalse(is_error, payload)
+                self.assertEqual(payload["state"], "failed")
+                self.assertEqual(payload["error"]["code"], "approval_required")
+                self.assertEqual(payload["approval"]["decision"], "reject")
+                self.assertIn("mode_reject", payload["approval"]["reason"])
+                self.assertEqual(self._line_count(files["count"]), 0)
+                self.assertEqual(client.elicitation_requests, [])
+            finally:
+                client.close()
+
+    def test_hybrid_health_capabilities_legacy_form_and_url_only(self) -> None:
+        for capabilities, expected in [
+            ({"elicitation": {"form": {}}}, True),
+            ({"elicitation": {}}, True),
+            ({"elicitation": {"url": {}}}, False),
+            ({"elicitation": {"form": False}}, False),
+            ({}, False),
+        ]:
+            with self.subTest(capabilities=capabilities), tempfile.TemporaryDirectory(
+                prefix="cb-baton-hybrid-"
+            ) as control:
+                client, _files = self._start(Path(control))
+                try:
+                    client.initialize(capabilities)
+                    health, _ = client.call_tool("cb_health", {"probe": False})
+                    caps = health["approval"]["client_capabilities"]
+                    self.assertEqual(caps["form_elicitation"], expected)
+                    self.assertEqual(caps["elicitation"], expected)
+                    self.assertTrue(caps["initialized"])
+                    self.assertEqual(
+                        caps["elicitation_declared"], "elicitation" in capabilities
+                    )
+                finally:
+                    client.close()
+
+
 class WorkspaceSessionSchedulingTests(unittest.TestCase):
     def test_list_workspaces_stable_short_ids_and_multi_root(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cb-baton-ws-a-") as d1, tempfile.TemporaryDirectory(
@@ -1041,6 +1630,7 @@ class WorkspaceSessionSchedulingTests(unittest.TestCase):
                     "session_id",
                     "workspace_id",
                     "cwd",
+                    "title",
                     "busy",
                     "active_run_id",
                     "last_run_id",
@@ -1051,6 +1641,7 @@ class WorkspaceSessionSchedulingTests(unittest.TestCase):
             self.assertEqual(row["workspace_id"], ws_id)
             self.assertEqual(row["cwd"], str(client.project))
             self.assertFalse(row["busy"])
+            self.assertIsNone(row["title"])
             self.assertIsNone(row["active_run_id"])
             self.assertEqual(row["last_run_id"], first["run_id"])
             self.assertEqual(row["last_run_state"], "completed")
@@ -1804,7 +2395,7 @@ class ModelEffortTests(unittest.TestCase):
         try:
             init = client.initialize()
             self.assertEqual(init["serverInfo"]["version"], CB_VERSION)
-            self.assertEqual(CB_VERSION, "0.2.0-beta.1")
+            self.assertEqual(CB_VERSION, "0.2.0-beta.2")
             self.assertIn("cb_list_models", init["instructions"])
             payload, is_error = client.call_tool("cb_list_models", {})
             self.assertFalse(is_error, payload)
@@ -2977,7 +3568,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertEqual(overlap.backend, "mock")
 
     def test_version_and_help_parser_formats(self) -> None:
-        self.assertEqual(CB_VERSION, "0.2.0-beta.1")
+        self.assertEqual(CB_VERSION, "0.2.0-beta.2")
         parsed = parse_cli_help(
             "Available models: foo, bar\n"
             "Options:\n"
@@ -3279,6 +3870,1234 @@ class ConfigAndUnitTests(unittest.TestCase):
                 self.assertIsNone(linked.history_dir)
                 self.assertIn("符号链接", linked.history_error or "")
                 self.assertEqual(linked.backend, "mock")
+
+    def test_hybrid_auto_policy_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-hybrid-policy-") as outer:
+            outer_path = Path(outer).resolve()
+            cwd = outer_path / "project"
+            cwd.mkdir()
+            cwd_str = str(cwd)
+            (cwd / "docs" / "nested").mkdir(parents=True)
+            safe_md = cwd / "safe.md"
+            safe_md.write_text("ok", encoding="utf-8")
+            safe_txt = cwd / "safe.txt"
+            safe_txt.write_text("ok", encoding="utf-8")
+            safe_rst = cwd / "guide.rst"
+            safe_rst.write_text("ok", encoding="utf-8")
+            nested_md = cwd / "docs" / "nested" / "guide.md"
+            nested_md.write_text("ok", encoding="utf-8")
+            for name in ("secret.md", "credentials.md", "AGENTS.md", "config.txt"):
+                (cwd / name).write_text("x", encoding="utf-8")
+            (cwd / ".hidden.md").write_text("x", encoding="utf-8")
+            (cwd / "notes.py").write_text("x", encoding="utf-8")
+            existing = cwd / "existing.md"
+            existing.write_text("old", encoding="utf-8")
+            (cwd / "docs.md").mkdir()
+            outside = outer_path / "outside.md"
+            outside.write_text("outside", encoding="utf-8")
+            symlink = cwd / "link.md"
+            symlink_dir = cwd / "link-dir"
+            if os.name != "nt":
+                os.symlink(safe_md, symlink)
+                os.symlink(outer_path, symlink_dir)
+            hardlink = cwd / "hardlink.md"
+            try:
+                os.link(existing, hardlink)
+                has_hardlink = True
+            except OSError:
+                has_hardlink = False
+
+            def check(tool: str, raw: Any, allowed: bool, reason_fragment: str = "") -> None:
+                ok, reason = evaluate_hybrid_auto(tool, raw, cwd_str)
+                self.assertEqual(ok, allowed, (tool, raw, reason))
+                if reason_fragment:
+                    self.assertIn(reason_fragment, reason, (tool, raw, reason))
+
+            check("Read", {"file_path": str(safe_md)}, True, "safe_read_document")
+            check("Read", {"file_path": str(safe_txt)}, True)
+            check("Read", {"file_path": str(safe_rst)}, True)
+            check("Read", {"file_path": str(nested_md)}, True)
+            check("Write", {"file_path": str(cwd / "new.md"), "content": "hello"}, True)
+            check(
+                "Write",
+                {"file_path": str(cwd / "docs" / "nested" / "new.rst"), "content": "hello"},
+                True,
+            )
+
+            check("Bash", {"file_path": str(safe_md)}, False, "unsupported_tool")
+            check("Delete", {"file_path": str(safe_md)}, False, "unsupported_tool")
+            check("Install", {"file_path": str(safe_md)}, False, "unsupported_tool")
+            check("read", {"file_path": str(safe_md)}, False, "unsupported_tool")
+            check("Read", None, False, "raw_input_not_object")
+            check("Read", "safe.md", False, "raw_input_not_object")
+            check("Read", {"file_path": "safe.md"}, False, "path_not_absolute")
+            check("Read", {"file_path": str(outside)}, False, "outside_cwd")
+            check(
+                "Read",
+                {"file_path": f"{cwd_str}/docs/../safe.md"},
+                False,
+                "path_traversal",
+            )
+            check("Read", {"file_path": str(cwd / ".hidden.md")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "secret.md")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "credentials.md")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "config.txt")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "AGENTS.md")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "notes.py")}, False, "unsupported_extension")
+            check("Read", {"file_path": str(cwd / "missing.md")}, False, "missing_path")
+            check("Read", {"file_path": str(cwd / "docs.md")}, False, "not_regular_file")
+            check("Read", {"file_path": str(cwd)}, False, "invalid_path")
+            check(
+                "Read",
+                {"file_path": str(safe_md), "offset": 0},
+                False,
+                "unexpected_arguments",
+            )
+            if os.name != "nt":
+                check("Read", {"file_path": str(symlink)}, False, "link_or_reparse_point")
+                check(
+                    "Write",
+                    {"file_path": str(symlink_dir / "new.md"), "content": "x"},
+                    False,
+                    "link_or_reparse_point",
+                )
+            if has_hardlink:
+                check("Read", {"file_path": str(hardlink)}, False, "hardlink")
+            check(
+                "Write",
+                {"file_path": str(existing), "content": "overwrite"},
+                False,
+                "overwrite_existing",
+            )
+            check(
+                "Write",
+                {"file_path": str(cwd / "missing-dir" / "new.md"), "content": "x"},
+                False,
+                "missing_path",
+            )
+            check(
+                "Write",
+                {"file_path": str(cwd / "new.md"), "content": "x" * (64 * 1024 + 1)},
+                False,
+                "unsafe_write_content",
+            )
+            check(
+                "Write",
+                {"file_path": str(cwd / "new.md"), "content": "bad\x00text"},
+                False,
+                "unsafe_write_content",
+            )
+            check(
+                "Write",
+                {"file_path": str(cwd / "new.md"), "content": 123},
+                False,
+                "unsafe_write_content",
+            )
+            check(
+                "Write",
+                {"file_path": str(cwd / "new.md")},
+                False,
+                "unexpected_arguments",
+            )
+            check(
+                "Write",
+                {"file_path": str(cwd / "new.md"), "content": "x", "mode": "append"},
+                False,
+                "unexpected_arguments",
+            )
+            check(
+                "Write",
+                {"file_path": str(cwd / ".hidden.md"), "content": "x"},
+                False,
+                "hidden_or_sensitive",
+            )
+
+            self.assertEqual(
+                request_tool_name({"codebuddy.ai/toolName": "Read"}, {}), "Read"
+            )
+            self.assertEqual(
+                request_tool_name(
+                    None, {"_meta": {"codebuddy.ai/toolName": "Write"}}
+                ),
+                "Write",
+            )
+            self.assertIsNone(
+                request_tool_name(
+                    {"codebuddy.ai/toolName": "Read"},
+                    {"_meta": {"codebuddy.ai/toolName": "Write"}},
+                )
+            )
+            self.assertIsNone(request_tool_name({}, {}))
+
+
+class QueueAndReadbackTests(unittest.TestCase):
+    """Parity additions: aliases, bounded FIFO queue, memory readback and titles."""
+
+    @staticmethod
+    def _wait_for(predicate, timeout: float = 6.0, message: str = "condition") -> Any:
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            last = predicate()
+            if last:
+                return last
+            time.sleep(0.02)
+        raise AssertionError(f"timed out waiting for {message} (last={last!r})")
+
+    def test_01_message_and_reasoning_effort_aliases_conflict_and_steer_reject(self) -> None:
+        client = McpClient()
+        try:
+            client.initialize()
+            first, err = client.call_tool(
+                "cb_send", {"message": "alias-one", "reasoning_effort": "high"}
+            )
+            self.assertFalse(err, first)
+            sid = first["session_id"]
+            self.assertEqual(first["effort"], "high")
+            waited, _ = client.call_tool(
+                "cb_wait", {"run_id": first["run_id"], "timeout_s": 5}
+            )
+            self.assertEqual(waited["ended"][0]["state"], "completed")
+            self.assertIn("alias-one", waited["ended"][0]["final_text"])
+            self.assertEqual(waited["ended"][0]["effort"], "high")
+
+            same, err_same = client.call_tool(
+                "cb_dispatch",
+                {
+                    "task": "same-text",
+                    "message": "same-text",
+                    "effort": "low",
+                    "reasoning_effort": "low",
+                    "wait_timeout_s": 5,
+                },
+            )
+            self.assertFalse(err_same, same)
+            self.assertEqual(same["state"], "completed")
+            self.assertEqual(same["effort"], "low")
+            self.assertIn("same-text", same["final_text"])
+
+            cont, err_cont = client.call_tool(
+                "cb_dispatch",
+                {
+                    "message": "alias-continue",
+                    "session_id": sid,
+                    "reasoning_effort": "high",
+                    "wait_timeout_s": 5,
+                },
+            )
+            self.assertFalse(err_cont, cont)
+            self.assertEqual(cont["final_text"], "MOCK_OK(turn=2): alias-continue")
+            self.assertEqual(cont["session_id"], sid)
+            self.assertEqual(cont["effort"], "high")
+
+            bad_cases = [
+                ({"task": "a", "message": "b"}, "conflicting_inputs"),
+                ({"message": "x", "effort": "low", "reasoning_effort": "high"}, "effort_conflict"),
+                ({}, "invalid_params"),
+                ({"message": "x", "mode": "bogus"}, "invalid_params"),
+                ({"message": "x", "mode": "steer"}, "steer_unsupported"),
+                ({"message": "x", "effort": ""}, "invalid_effort"),
+            ]
+            for tool in ("cb_send", "cb_dispatch"):
+                for arguments, code in bad_cases:
+                    payload, is_error = client.call_tool(tool, arguments)
+                    self.assertTrue(is_error, (tool, arguments, payload))
+                    self.assertEqual(payload["error"]["code"], code, (tool, arguments))
+
+            steer_dispatch, err_sd = client.call_tool(
+                "cb_dispatch", {"message": "x", "mode": "steer", "wait_timeout_s": 1}
+            )
+            self.assertTrue(err_sd, steer_dispatch)
+            self.assertEqual(steer_dispatch["error"]["code"], "steer_unsupported")
+
+            mismatch, err_mm = client.call_tool(
+                "cb_dispatch",
+                {
+                    "message": "x",
+                    "session_id": sid,
+                    "reasoning_effort": "low",
+                    "wait_timeout_s": 5,
+                },
+            )
+            self.assertTrue(err_mm, mismatch)
+            self.assertEqual(mismatch["error"]["code"], "session_effort_mismatch")
+
+            listed, _ = client.call_tool("cb_list_sessions", {})
+            self.assertEqual(len(listed["sessions"]), 2)
+        finally:
+            client.close()
+
+    def test_02_followup_fifo_bounded_edit_remove_cancel_and_memory_view(self) -> None:
+        client = McpClient()
+        try:
+            client.initialize()
+            alpha, err = client.call_tool(
+                "cb_send", {"message": "[slow:0.8] Alpha"}
+            )
+            self.assertFalse(err, alpha)
+            sid = alpha["session_id"]
+
+            legacy_busy, err_busy = client.call_tool(
+                "cb_send", {"task": "blocked", "session_id": sid}
+            )
+            self.assertTrue(err_busy, legacy_busy)
+            self.assertEqual(legacy_busy["error"]["code"], "session_busy")
+
+            bravo, err_b = client.call_tool(
+                "cb_send",
+                {"message": "Bravo", "session_id": sid, "mode": "followup"},
+            )
+            self.assertFalse(err_b, bravo)
+            self.assertTrue(bravo["queued"])
+            self.assertEqual(bravo["state"], "queued")
+            self.assertEqual(bravo["mode"], "followup")
+            self.assertEqual(bravo["queue_position"], 1)
+            self.assertEqual(bravo["queued_behind"], alpha["run_id"])
+            self.assertTrue(bravo["continued_session"])
+            self.assertNotEqual(bravo["run_id"], alpha["run_id"])
+
+            charlie, err_c = client.call_tool(
+                "cb_send",
+                {"task": "Charlie", "session_id": sid, "mode": "followup"},
+            )
+            self.assertFalse(err_c, charlie)
+            self.assertEqual(charlie["queue_position"], 2)
+
+            activity, err_a = client.call_tool(
+                "cb_call",
+                {"name": "cb_session_activity", "arguments": {"session_id": sid}},
+            )
+            self.assertFalse(err_a, activity)
+            self.assertTrue(activity["busy"])
+            self.assertEqual(activity["active_run_id"], alpha["run_id"])
+            self.assertEqual(activity["queue_length"], 2)
+            self.assertEqual(
+                [r["run_id"] for r in activity["queued_runs"]],
+                [bravo["run_id"], charlie["run_id"]],
+            )
+            self.assertEqual(
+                [r["queue_position"] for r in activity["queued_runs"]], [1, 2]
+            )
+            self.assertNotIn("activity", activity)
+
+            session_status, _ = client.call_tool("cb_status", {"session_id": sid})
+            self.assertEqual(session_status["active_run_id"], alpha["run_id"])
+            self.assertEqual(session_status["queue_length"], 2)
+            self.assertEqual(
+                [r["run_id"] for r in session_status["queued_runs"]],
+                [bravo["run_id"], charlie["run_id"]],
+            )
+            self.assertIsNone(session_status["title"])
+
+            runs, err_runs = client.call_tool(
+                "cb_call", {"name": "cb_list_runs", "arguments": {"session_id": sid}}
+            )
+            self.assertFalse(err_runs, runs)
+            self.assertEqual(
+                [r["run_id"] for r in runs["runs"]],
+                [charlie["run_id"], bravo["run_id"], alpha["run_id"]],
+            )
+            queued_rows = {r["run_id"]: r for r in runs["runs"]}
+            self.assertEqual(queued_rows[bravo["run_id"]]["state"], "queued")
+            self.assertEqual(queued_rows[bravo["run_id"]]["message_preview"], "Bravo")
+            self.assertEqual(queued_rows[bravo["run_id"]]["queue_position"], 1)
+            self.assertNotIn("final_text", queued_rows[bravo["run_id"]])
+            self.assertEqual(queued_rows[charlie["run_id"]]["queue_position"], 2)
+
+            limited, _ = client.call_tool("cb_list_runs", {"session_id": sid, "limit": 2})
+            self.assertEqual(
+                [r["run_id"] for r in limited["runs"]],
+                [charlie["run_id"], bravo["run_id"]],
+            )
+            for bad_limit in (0, 101, True, "2"):
+                bad, is_err = client.call_tool("cb_list_runs", {"limit": bad_limit})
+                self.assertTrue(is_err, bad)
+                self.assertEqual(bad["error"]["code"], "invalid_params")
+
+            edited, err_edit = client.call_tool(
+                "cb_call",
+                {
+                    "name": "cb_update_queued",
+                    "arguments": {
+                        "run_id": bravo["run_id"],
+                        "action": "edit",
+                        "message": "Bravo-edited",
+                    },
+                },
+            )
+            self.assertFalse(err_edit, edited)
+            self.assertEqual(edited["action"], "edit")
+            self.assertEqual(edited["state"], "queued")
+            self.assertEqual(edited["message_preview"], "Bravo-edited")
+
+            for bad_edit, code in (
+                ({"run_id": bravo["run_id"], "action": "edit"}, "invalid_params"),
+                ({"run_id": bravo["run_id"], "action": "edit", "message": "  \n"}, "invalid_params"),
+                ({"run_id": bravo["run_id"], "action": "steer"}, "steer_unsupported"),
+                ({"run_id": bravo["run_id"], "action": "pause"}, "invalid_params"),
+                ({"run_id": "run_missing", "action": "remove"}, "run_not_found"),
+            ):
+                bad, is_err = client.call_tool(
+                    "cb_call", {"name": "cb_update_queued", "arguments": bad_edit}
+                )
+                self.assertTrue(is_err, (bad_edit, bad))
+                self.assertEqual(bad["error"]["code"], code, bad_edit)
+
+            activity2, _ = client.call_tool(
+                "cb_call",
+                {"name": "cb_session_activity", "arguments": {"session_id": sid}},
+            )
+            self.assertEqual(activity2["queue_length"], 2)
+            self.assertEqual(activity2["queued_runs"][0]["message_preview"], "Bravo-edited")
+
+            waited_c, _ = client.call_tool(
+                "cb_wait", {"run_id": charlie["run_id"], "timeout_s": 10}
+            )
+            self.assertEqual(waited_c["ended"][0]["state"], "completed")
+            self.assertEqual(
+                waited_c["ended"][0]["final_text"], "MOCK_OK(turn=3): Charlie"
+            )
+            waited_b, _ = client.call_tool(
+                "cb_wait", {"run_id": bravo["run_id"], "timeout_s": 5}
+            )
+            self.assertEqual(
+                waited_b["ended"][0]["final_text"], "MOCK_OK(turn=2): Bravo-edited"
+            )
+            waited_a, _ = client.call_tool(
+                "cb_wait", {"run_id": alpha["run_id"], "timeout_s": 5}
+            )
+            self.assertEqual(waited_a["ended"][0]["state"], "completed")
+
+            idle, _ = client.call_tool(
+                "cb_call",
+                {"name": "cb_session_activity", "arguments": {"session_id": sid}},
+            )
+            self.assertFalse(idle["busy"])
+            self.assertEqual(idle["queue_length"], 0)
+            self.assertEqual(idle["bridge_runs"], [])
+            self.assertEqual(idle["state"], "idle")
+
+            runs2, _ = client.call_tool(
+                "cb_call", {"name": "cb_list_runs", "arguments": {"session_id": sid}}
+            )
+            self.assertEqual(
+                [r["state"] for r in runs2["runs"]], ["completed", "completed", "completed"]
+            )
+            self.assertEqual(runs2["runs"][1]["message_preview"], "Bravo-edited")
+            self.assertIn("Bravo-edited", runs2["runs"][1]["final_text"])
+            self.assertIn("Charlie", runs2["runs"][0]["final_text"])
+            self.assertEqual(runs2["runs"][2]["message_preview"], "[slow:0.8] Alpha")
+            for row in runs2["runs"]:
+                self.assertRegex(row["created_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                self.assertRegex(row["started_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                self.assertRegex(row["finished_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+            read, err_read = client.call_tool("cb_read_session", {"session_id": sid})
+            self.assertFalse(err_read, read)
+            self.assertEqual(read["total_messages"], 6)
+            self.assertEqual(read["text_limit"], 2000)
+            self.assertTrue(read["in_memory"])
+            self.assertIsNone(read["title"])
+            messages = read["messages"]
+            self.assertEqual(
+                [m["role"] for m in messages],
+                ["user", "assistant", "user", "assistant", "user", "assistant"],
+            )
+            self.assertEqual(
+                [m["text"] for m in messages if m["role"] == "user"],
+                ["[slow:0.8] Alpha", "Bravo-edited", "Charlie"],
+            )
+            self.assertEqual(messages[1]["text"], "slow-working done")
+            self.assertEqual(messages[3]["text"], "MOCK_OK(turn=2): Bravo-edited")
+            self.assertEqual(messages[5]["text"], "MOCK_OK(turn=3): Charlie")
+            self.assertEqual(messages[1]["state"], "completed")
+            self.assertEqual(messages[1]["run_id"], alpha["run_id"])
+            for message in messages:
+                self.assertRegex(message["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                self.assertNotIn("tools", message)
+            only_last, _ = client.call_tool(
+                "cb_read_session", {"session_id": sid, "last": 1}
+            )
+            self.assertEqual(only_last["total_messages"], 6)
+            self.assertEqual(len(only_last["messages"]), 1)
+            self.assertEqual(only_last["messages"][0]["role"], "assistant")
+            for bad_last in (0, 51, True, "2"):
+                bad, is_err = client.call_tool(
+                    "cb_read_session", {"session_id": sid, "last": bad_last}
+                )
+                self.assertTrue(is_err, (bad_last, bad))
+                self.assertEqual(bad["error"]["code"], "invalid_params")
+            unknown, err_unknown = client.call_tool("cb_read_session", {})
+            self.assertTrue(err_unknown, unknown)
+            self.assertEqual(unknown["error"]["code"], "invalid_params")
+            missing, err_missing = client.call_tool(
+                "cb_read_session", {"session_id": "mock_sess_missing"}
+            )
+            self.assertTrue(err_missing, missing)
+            self.assertEqual(missing["error"]["code"], "session_not_found")
+            self.assertIn("内存", missing["error"]["message"])
+
+            # cb_dispatch with mode=followup also queues; a short wait returns the
+            # queued state while the run stays awaitable by run_id.
+            slow2, _ = client.call_tool(
+                "cb_send", {"message": "[slow:0.4] Slow-two"}
+            )
+            sid2 = slow2["session_id"]
+            d2, err_d2 = client.call_tool(
+                "cb_dispatch",
+                {
+                    "message": "Dispatch-queued",
+                    "session_id": sid2,
+                    "mode": "followup",
+                    "wait_timeout_s": 0.05,
+                },
+            )
+            self.assertFalse(err_d2, d2)
+            self.assertEqual(d2["state"], "queued")
+            self.assertTrue(d2["wait_timed_out"])
+            self.assertTrue(d2["continued_session"])
+            d2_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": d2["run_id"], "timeout_s": 5}
+            )
+            self.assertEqual(
+                d2_wait["ended"][0]["final_text"],
+                "MOCK_OK(turn=2): Dispatch-queued",
+            )
+            client.call_tool("cb_wait", {"run_id": slow2["run_id"], "timeout_s": 5})
+
+            # Removing one queued row leaves the rest of the FIFO intact.
+            delta, _ = client.call_tool(
+                "cb_send", {"message": "[slow:0.4] Delta"}
+            )
+            sid_d = delta["session_id"]
+            echo, _ = client.call_tool(
+                "cb_send",
+                {"message": "Echo-original", "session_id": sid_d, "mode": "followup"},
+            )
+            foxtrot, _ = client.call_tool(
+                "cb_send",
+                {"message": "Foxtrot", "session_id": sid_d, "mode": "followup"},
+            )
+            removed, err_rem = client.call_tool(
+                "cb_call",
+                {
+                    "name": "cb_update_queued",
+                    "arguments": {"run_id": echo["run_id"], "action": "remove"},
+                },
+            )
+            self.assertFalse(err_rem, removed)
+            self.assertEqual(removed["action"], "remove")
+            self.assertEqual(removed["state"], "cancelled")
+            echo_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": echo["run_id"], "timeout_s": 2}
+            )
+            self.assertEqual(echo_wait["ended"][0]["state"], "cancelled")
+            self.assertEqual(echo_wait["ended"][0]["error"]["code"], "cancelled")
+            fox_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": foxtrot["run_id"], "timeout_s": 10}
+            )
+            self.assertEqual(
+                fox_wait["ended"][0]["final_text"], "MOCK_OK(turn=2): Foxtrot"
+            )
+            client.call_tool("cb_wait", {"run_id": delta["run_id"], "timeout_s": 5})
+            delta_read, _ = client.call_tool("cb_read_session", {"session_id": sid_d})
+            texts_d = [m["text"] for m in delta_read["messages"]]
+            self.assertNotIn("Echo-original", " ".join(texts_d))
+            self.assertEqual(
+                [m["text"] for m in delta_read["messages"] if m["role"] == "user"],
+                ["[slow:0.4] Delta", "Foxtrot"],
+            )
+            terminal_edit, err_te = client.call_tool(
+                "cb_call",
+                {
+                    "name": "cb_update_queued",
+                    "arguments": {"run_id": delta["run_id"], "action": "remove"},
+                },
+            )
+            self.assertTrue(err_te, terminal_edit)
+            self.assertEqual(terminal_edit["error"]["code"], "run_not_queued")
+
+            # cb_cancel(run_id) on a queued row cancels only that row.
+            golf, _ = client.call_tool(
+                "cb_send", {"message": "[slow:0.4] Golf"}
+            )
+            sid_g = golf["session_id"]
+            hotel, _ = client.call_tool(
+                "cb_send",
+                {"message": "Hotel", "session_id": sid_g, "mode": "followup"},
+            )
+            india, _ = client.call_tool(
+                "cb_send",
+                {"message": "India", "session_id": sid_g, "mode": "followup"},
+            )
+            juliet, _ = client.call_tool(
+                "cb_send",
+                {"message": "Juliet", "session_id": sid_g, "mode": "followup"},
+            )
+            cancelled_h, _ = client.call_tool("cb_cancel", {"run_id": hotel["run_id"]})
+            self.assertEqual(cancelled_h["state"], "cancelled")
+            self.assertEqual(cancelled_h["error"]["code"], "cancelled")
+            hotel_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": hotel["run_id"], "timeout_s": 2}
+            )
+            self.assertEqual(hotel_wait["ended"][0]["state"], "cancelled")
+            juliet_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": juliet["run_id"], "timeout_s": 10}
+            )
+            self.assertEqual(
+                juliet_wait["ended"][0]["final_text"], "MOCK_OK(turn=3): Juliet"
+            )
+            client.call_tool("cb_wait", {"run_id": india["run_id"], "timeout_s": 5})
+            client.call_tool("cb_wait", {"run_id": golf["run_id"], "timeout_s": 5})
+            golf_read, _ = client.call_tool("cb_read_session", {"session_id": sid_g})
+            self.assertEqual(
+                [m["text"] for m in golf_read["messages"] if m["role"] == "user"],
+                ["[slow:0.4] Golf", "India", "Juliet"],
+            )
+            self.assertNotIn("Hotel", json.dumps(golf_read, ensure_ascii=False))
+
+            # Capacity: 16 queued rows are accepted, the 17th is refused; the
+            # response stays bounded. Cancelling the active run drops all rows.
+            kilo, _ = client.call_tool("cb_send", {"message": "[slow:3] Kilo"})
+            sid_k = kilo["session_id"]
+            queued_ids: list[str] = []
+            for index in range(16):
+                row, is_err = client.call_tool(
+                    "cb_send",
+                    {
+                        "message": f"Q{index}",
+                        "session_id": sid_k,
+                        "mode": "followup",
+                    },
+                )
+                self.assertFalse(is_err, row)
+                self.assertTrue(row["queued"])
+                self.assertEqual(row["queue_position"], index + 1)
+                queued_ids.append(row["run_id"])
+            overflow, err_over = client.call_tool(
+                "cb_send",
+                {"message": "Q16", "session_id": sid_k, "mode": "followup"},
+            )
+            self.assertTrue(err_over, overflow)
+            self.assertEqual(overflow["error"]["code"], "queue_full")
+            active_k, _ = client.call_tool(
+                "cb_call",
+                {"name": "cb_session_activity", "arguments": {"session_id": sid_k}},
+            )
+            self.assertEqual(active_k["queue_length"], 16)
+            cancelled_k, err_ck = client.call_tool(
+                "cb_cancel", {"run_id": kilo["run_id"]}
+            )
+            self.assertFalse(err_ck, cancelled_k)
+            self.assertEqual(cancelled_k["state"], "cancelled")
+            self.assertEqual(
+                set(cancelled_k["removed_from_queue"]), set(queued_ids)
+            )
+            first_dropped, _ = client.call_tool(
+                "cb_wait", {"run_id": queued_ids[0], "timeout_s": 3}
+            )
+            self.assertEqual(first_dropped["ended"][0]["state"], "cancelled")
+            self.assertEqual(
+                first_dropped["ended"][0]["error"]["code"], "queue_cancelled"
+            )
+            last_dropped, _ = client.call_tool(
+                "cb_wait", {"run_id": queued_ids[-1], "timeout_s": 3}
+            )
+            self.assertEqual(last_dropped["ended"][0]["state"], "cancelled")
+            k_activity, _ = client.call_tool(
+                "cb_call",
+                {"name": "cb_session_activity", "arguments": {"session_id": sid_k}},
+            )
+            self.assertFalse(k_activity["busy"])
+            self.assertEqual(k_activity["queue_length"], 0)
+            k_read, _ = client.call_tool("cb_read_session", {"session_id": sid_k})
+            k_json = json.dumps(k_read, ensure_ascii=False)
+            self.assertNotIn("Q0", k_json)
+            self.assertNotIn("Q15", k_json)
+            self.assertEqual(
+                [m["text"] for m in k_read["messages"] if m["role"] == "user"],
+                ["[slow:3] Kilo"],
+            )
+        finally:
+            client.close()
+
+    def test_03_queue_stops_on_active_failure_and_can_continue_after_recovery(self) -> None:
+        client = McpClient()
+        try:
+            client.initialize()
+            root, err = client.call_tool(
+                "cb_send", {"message": "[slow:0.4] Root"}
+            )
+            self.assertFalse(err, root)
+            sid = root["session_id"]
+            failing, err_f = client.call_tool(
+                "cb_send",
+                {"message": "[login] Bad-login", "session_id": sid, "mode": "followup"},
+            )
+            self.assertFalse(err_f, failing)
+            never, err_n = client.call_tool(
+                "cb_send",
+                {"message": "Never-run", "session_id": sid, "mode": "followup"},
+            )
+            self.assertFalse(err_n, never)
+            self.assertEqual(never["queue_position"], 2)
+
+            never_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": never["run_id"], "timeout_s": 10}
+            )
+            ended_never = never_wait["ended"][0]
+            self.assertEqual(ended_never["state"], "cancelled")
+            self.assertEqual(ended_never["error"]["code"], "queue_cancelled")
+            self.assertNotIn("Never-run", json.dumps(never_wait, ensure_ascii=False))
+
+            failing_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": failing["run_id"], "timeout_s": 3}
+            )
+            self.assertEqual(failing_wait["ended"][0]["state"], "failed")
+            self.assertIn("error", failing_wait["ended"][0])
+            root_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": root["run_id"], "timeout_s": 5}
+            )
+            self.assertEqual(root_wait["ended"][0]["state"], "completed")
+
+            read, _ = client.call_tool("cb_read_session", {"session_id": sid})
+            self.assertNotIn("Never-run", json.dumps(read, ensure_ascii=False))
+            self.assertEqual(
+                [m["text"] for m in read["messages"] if m["role"] == "user"],
+                ["[slow:0.4] Root", "[login] Bad-login"],
+            )
+            activity, _ = client.call_tool(
+                "cb_call",
+                {"name": "cb_session_activity", "arguments": {"session_id": sid}},
+            )
+            self.assertEqual(activity["queue_length"], 0)
+            self.assertFalse(activity["busy"])
+
+            after, err_after = client.call_tool(
+                "cb_dispatch",
+                {
+                    "message": "After-failure",
+                    "session_id": sid,
+                    "wait_timeout_s": 5,
+                },
+            )
+            self.assertFalse(err_after, after)
+            self.assertEqual(after["state"], "completed")
+            self.assertEqual(after["final_text"], "MOCK_OK(turn=2): After-failure")
+        finally:
+            client.close()
+
+    def test_04_native_gate_approval_reject_and_fresh_approval_for_queued(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-queue-approval-") as control:
+            control_dir = Path(control)
+            release = control_dir / "release.txt"
+            count = control_dir / "count.txt"
+            capture = control_dir / "capture.txt"
+            env = {
+                "CB_BATON_APPROVAL": "native",
+                "CB_BATON_APPROVAL_TIMEOUT_S": "6",
+                "CB_TEST_DIALOG_MODE": "gate",
+                "CB_TEST_DIALOG_RELEASE": str(release),
+                "CB_TEST_DIALOG_CAPTURE": str(capture),
+                "CB_TEST_DIALOG_COUNT": str(count),
+            }
+            client = McpClient(
+                env,
+                server_cmd=[sys.executable, str(ROOT / "tests" / "fake_dialog_server.py")],
+            )
+
+            def dialog_count() -> int:
+                if not count.exists():
+                    return 0
+                return len([line for line in count.read_text(encoding="utf-8").splitlines() if line.strip()])
+
+            try:
+                client.initialize()
+                first, err = client.call_tool(
+                    "cb_send", {"message": "[permission] gate-reject"}
+                )
+                self.assertFalse(err, first)
+                self._wait_for(lambda: dialog_count() >= 1, message="first explicit approval dialog")
+                queued, err_q = client.call_tool(
+                    "cb_send",
+                    {
+                        "message": "Queued-after-reject",
+                        "session_id": first["session_id"],
+                        "mode": "followup",
+                    },
+                )
+                self.assertFalse(err_q, queued)
+                self.assertTrue(queued["queued"])
+                release.write_text("deny", encoding="utf-8")
+                first_wait, _ = client.call_tool(
+                    "cb_wait", {"run_id": first["run_id"], "timeout_s": 5}
+                )
+                ended = first_wait["ended"][0]
+                self.assertEqual(ended["state"], "failed")
+                self.assertEqual(ended["error"]["code"], "approval_required")
+                self.assertEqual(ended["approval"]["decision"], "reject")
+                queued_wait, _ = client.call_tool(
+                    "cb_wait", {"run_id": queued["run_id"], "timeout_s": 3}
+                )
+                self.assertEqual(queued_wait["ended"][0]["state"], "cancelled")
+                self.assertEqual(
+                    queued_wait["ended"][0]["error"]["code"], "queue_cancelled"
+                )
+                read, _ = client.call_tool(
+                    "cb_read_session", {"session_id": first["session_id"]}
+                )
+                self.assertNotIn(
+                    "Queued-after-reject", json.dumps(read, ensure_ascii=False)
+                )
+                self.assertEqual(dialog_count(), 1)
+
+                # A completed, explicitly allowed run does not lend its approval
+                # to the queued run: the queued permission needs a fresh dialog.
+                release.unlink()
+                second, err_s = client.call_tool(
+                    "cb_send", {"message": "[permission] first-allow"}
+                )
+                self.assertFalse(err_s, second)
+                self._wait_for(lambda: dialog_count() >= 2, message="second explicit approval dialog")
+                queued2, err_q2 = client.call_tool(
+                    "cb_send",
+                    {
+                        "message": "[permission] second-fresh",
+                        "session_id": second["session_id"],
+                        "mode": "followup",
+                    },
+                )
+                self.assertFalse(err_q2, queued2)
+                self.assertTrue(queued2["queued"])
+                release.write_text("allow", encoding="utf-8")
+                second_wait, _ = client.call_tool(
+                    "cb_wait", {"run_id": second["run_id"], "timeout_s": 6}
+                )
+                ended_second = second_wait["ended"][0]
+                self.assertEqual(ended_second["state"], "completed")
+                self.assertEqual(ended_second["approval"]["decision"], "allow_once")
+                self.assertEqual(ended_second.get("approval_count"), None)
+                self._wait_for(
+                    lambda: dialog_count() >= 3,
+                    message="queued run's own explicit approval dialog",
+                )
+                queued2_wait, _ = client.call_tool(
+                    "cb_wait", {"run_id": queued2["run_id"], "timeout_s": 6}
+                )
+                ended_q2 = queued2_wait["ended"][0]
+                self.assertEqual(ended_q2["state"], "completed")
+                self.assertEqual(ended_q2["final_text"], "mock permission allow-executed")
+                self.assertEqual(ended_q2["approval"]["decision"], "allow_once")
+                self.assertEqual(ended_q2.get("approval_count"), None)
+                self.assertEqual(dialog_count(), 3)
+                captures = [
+                    json.loads(line)
+                    for line in capture.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(captures), 3)
+                read2, _ = client.call_tool(
+                    "cb_read_session", {"session_id": second["session_id"]}
+                )
+                self.assertEqual(
+                    [m["text"] for m in read2["messages"] if m["role"] == "user"],
+                    ["[permission] first-allow", "[permission] second-fresh"],
+                )
+            finally:
+                client.close()
+
+    def test_05_read_session_truncation_titles_query_proxy_and_memory_restart(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-persist-") as project_dir, tempfile.TemporaryDirectory(
+            prefix="cb-baton-hist-"
+        ) as history_dir:
+            project_path = str(Path(project_dir).resolve())
+            history_path = str(Path(history_dir).resolve())
+
+            first_client = McpClient(
+                {"CB_BATON_HISTORY_DIR": history_path, "CB_BATON_ROOTS": project_path}
+            )
+            try:
+                first_client.initialize()
+                tool_run, err = first_client.call_tool(
+                    "cb_dispatch",
+                    {"message": "[tool] tool run", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, tool_run)
+                sid = tool_run["session_id"]
+                self.assertEqual(tool_run["final_text"], "tool-done")
+
+                read, err_read = first_client.call_tool(
+                    "cb_read_session", {"session_id": sid}
+                )
+                self.assertFalse(err_read, read)
+                self.assertEqual(read["total_messages"], 2)
+                self.assertEqual(read["cwd"], project_path)
+                self.assertTrue(read["in_memory"])
+                self.assertIsNone(read["title"])
+                user_msg, assistant_msg = read["messages"]
+                self.assertEqual(user_msg["role"], "user")
+                self.assertEqual(user_msg["text"], "[tool] tool run")
+                self.assertEqual(user_msg["run_id"], tool_run["run_id"])
+                self.assertNotIn("tools", user_msg)
+                self.assertEqual(assistant_msg["role"], "assistant")
+                self.assertEqual(assistant_msg["text"], "tool-done")
+                self.assertEqual(assistant_msg["tools"], ["mock_tool"])
+                self.assertEqual(assistant_msg["run_id"], tool_run["run_id"])
+                self.assertEqual(assistant_msg["state"], "completed")
+                for message in (user_msg, assistant_msg):
+                    self.assertRegex(message["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+                # Long prompts and replies are clipped in the in-memory view.
+                long_text = "L" * 3000
+                long_run, err_long = first_client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "message": long_text,
+                        "session_id": sid,
+                        "wait_timeout_s": 5,
+                    },
+                )
+                self.assertFalse(err_long, long_run)
+                self.assertEqual(long_run["state"], "completed")
+                clipped, _ = first_client.call_tool(
+                    "cb_read_session", {"session_id": sid, "last": 2}
+                )
+                self.assertEqual(clipped["total_messages"], 4)
+                self.assertEqual(len(clipped["messages"]), 2)
+                long_user, long_assistant = clipped["messages"]
+                for message in (long_user, long_assistant):
+                    self.assertLessEqual(len(message["text"]), 2000)
+                    self.assertTrue(message.get("truncated"))
+                self.assertTrue(long_user["text"].endswith("…"))
+                self.assertEqual(long_assistant["state"], "completed")
+                self.assertIn("MOCK_OK(turn=2): ", long_assistant["text"])
+
+                # Reading is read-only: no prompt/turn is consumed.
+                third, err_third = first_client.call_tool(
+                    "cb_dispatch",
+                    {"task": "third", "session_id": sid, "wait_timeout_s": 5},
+                )
+                self.assertFalse(err_third, third)
+                self.assertEqual(third["final_text"], "MOCK_OK(turn=3): third")
+
+                renamed, err_rename = first_client.call_tool(
+                    "cb_call",
+                    {
+                        "name": "cb_rename_session",
+                        "arguments": {"session_id": sid, "title": "  Sprint Alpha  "},
+                    },
+                )
+                self.assertFalse(err_rename, renamed)
+                self.assertEqual(renamed["title"], "Sprint Alpha")
+                self.assertTrue(renamed["memory_only"])
+                bad_title, err_bt = first_client.call_tool(
+                    "cb_rename_session", {"session_id": sid, "title": "   "}
+                )
+                self.assertTrue(err_bt, bad_title)
+                self.assertEqual(bad_title["error"]["code"], "invalid_title")
+                missing_title, err_mt = first_client.call_tool(
+                    "cb_rename_session", {"session_id": "mock_sess_missing", "title": "x"}
+                )
+                self.assertTrue(err_mt, missing_title)
+                self.assertEqual(missing_title["error"]["code"], "session_not_found")
+
+                for query in ("SPRINT", "  alpha  ", sid[-6:].upper(), Path(project_path).name.lower()):
+                    found, err_found = first_client.call_tool(
+                        "cb_list_sessions", {"query": query}
+                    )
+                    self.assertFalse(err_found, found)
+                    self.assertEqual(
+                        [row["session_id"] for row in found["sessions"]], [sid], query
+                    )
+                    self.assertEqual(found["sessions"][0]["title"], "Sprint Alpha")
+                none, _ = first_client.call_tool(
+                    "cb_list_sessions", {"query": "no-such-session-text"}
+                )
+                self.assertEqual(none["sessions"], [])
+                bad_query, err_bq = first_client.call_tool(
+                    "cb_list_sessions", {"query": 123}
+                )
+                self.assertTrue(err_bq, bad_query)
+                self.assertEqual(bad_query["error"]["code"], "invalid_params")
+                with_history_query, _ = first_client.call_tool(
+                    "cb_list_sessions",
+                    {"query": "sprint", "include_history": True},
+                )
+                self.assertEqual(
+                    [row["session_id"] for row in with_history_query["sessions"]], [sid]
+                )
+                self.assertEqual(with_history_query["sessions"][0]["title"], "Sprint Alpha")
+
+                workspaces, _ = first_client.call_tool("cb_list_workspaces", {})
+                ws = workspaces["workspaces"][0]
+                ws_id = ws["workspace_id"]
+                self.assertEqual(ws["path"], project_path)
+                self.assertEqual(ws["title"], ws["name"])
+                ws_renamed, err_wr = first_client.call_tool(
+                    "cb_call",
+                    {
+                        "name": "cb_rename_workspace",
+                        "arguments": {"workspace_id": ws_id, "title": "  Project Display  "},
+                    },
+                )
+                self.assertFalse(err_wr, ws_renamed)
+                self.assertEqual(ws_renamed["id"], ws_id)
+                self.assertEqual(ws_renamed["workspace_id"], ws_id)
+                self.assertEqual(ws_renamed["title"], "Project Display")
+                self.assertEqual(ws_renamed["path"], project_path)
+                self.assertTrue(ws_renamed["memory_only"])
+                ws_after, _ = first_client.call_tool("cb_list_workspaces", {})
+                row_ws = ws_after["workspaces"][0]
+                self.assertEqual(row_ws["title"], "Project Display")
+                self.assertEqual(row_ws["name"], ws["name"])
+                self.assertEqual(row_ws["path"], project_path)
+                self.assertTrue(Path(project_path).is_dir())
+
+                ws_by_path, err_wp = first_client.call_tool(
+                    "cb_call",
+                    {
+                        "name": "cb_rename_workspace",
+                        "arguments": {"path": project_path, "title": "By Path"},
+                    },
+                )
+                self.assertFalse(err_wp, ws_by_path)
+                self.assertEqual(ws_by_path["title"], "By Path")
+                for arguments, code in (
+                    ({"title": "   "}, "invalid_title"),
+                    ({}, "invalid_title"),
+                    ({"title": "x"}, "invalid_params"),
+                    ({"title": "x", "workspace_id": "ws_missing"}, "workspace_not_found"),
+                    ({"title": "x", "path": project_path + "-missing"}, "workspace_not_found"),
+                ):
+                    bad, is_err = first_client.call_tool(
+                        "cb_call",
+                        {"name": "cb_rename_workspace", "arguments": arguments},
+                    )
+                    self.assertTrue(is_err, (arguments, bad))
+                    self.assertEqual(bad["error"]["code"], code, arguments)
+
+                # Unknown proxy names only return the five-entry catalog; they
+                # change nothing and cannot reach arbitrary tools or commands.
+                sessions_before, _ = first_client.call_tool("cb_list_sessions", {})
+                runs_before, _ = first_client.call_tool("cb_list_runs", {})
+                for unknown_name in ("cb_health", "nope", "cb_call", "cb_read_session"):
+                    bad, is_err = first_client.call_tool(
+                        "cb_call", {"name": unknown_name, "arguments": {}}
+                    )
+                    self.assertTrue(is_err, (unknown_name, bad))
+                    self.assertEqual(bad["error"]["code"], "unknown_tool")
+                    message = bad["error"]["message"]
+                    for allowed in (
+                        "cb_list_runs",
+                        "cb_session_activity",
+                        "cb_update_queued",
+                        "cb_rename_session",
+                        "cb_rename_workspace",
+                    ):
+                        self.assertIn(allowed, message)
+                    self.assertIn("inputSchema", message)
+                for bad_call in (
+                    {},
+                    {"name": "cb_list_runs", "arguments": "not-an-object"},
+                    {"name": 42},
+                ):
+                    bad, is_err = first_client.call_tool("cb_call", bad_call)
+                    self.assertTrue(is_err, (bad_call, bad))
+                    self.assertEqual(bad["error"]["code"], "invalid_params")
+                sessions_after, _ = first_client.call_tool("cb_list_sessions", {})
+                runs_after, _ = first_client.call_tool("cb_list_runs", {})
+                self.assertEqual(
+                    [s["session_id"] for s in sessions_before["sessions"]],
+                    [s["session_id"] for s in sessions_after["sessions"]],
+                )
+                self.assertEqual(
+                    [r["run_id"] for r in runs_before["runs"]],
+                    [r["run_id"] for r in runs_after["runs"]],
+                )
+
+                # The five hidden helpers are reachable directly (like dsh_call
+                # targets) even though tools/list stays compact.
+                listed_tools = first_client.request("tools/list", {})
+                listed_names = {tool["name"] for tool in listed_tools["tools"]}
+                for hidden in (
+                    "cb_list_runs",
+                    "cb_session_activity",
+                    "cb_update_queued",
+                    "cb_rename_session",
+                    "cb_rename_workspace",
+                ):
+                    self.assertNotIn(hidden, listed_names)
+                direct_runs, err_dr = first_client.call_tool(
+                    "cb_list_runs", {"session_id": sid}
+                )
+                self.assertFalse(err_dr, direct_runs)
+                self.assertEqual(len(direct_runs["runs"]), 3)
+                direct_activity, err_da = first_client.call_tool(
+                    "cb_session_activity", {"session_id": sid}
+                )
+                self.assertFalse(err_da, direct_activity)
+                self.assertFalse(direct_activity["busy"])
+                unknown_session_activity, err_ua = first_client.call_tool(
+                    "cb_session_activity", {"session_id": "missing"}
+                )
+                self.assertTrue(err_ua, unknown_session_activity)
+                self.assertEqual(unknown_session_activity["error"]["code"], "session_not_found")
+
+                # No message text or memory-only display title reached disk.
+                disk_text = ""
+                for path in Path(history_path).rglob("*"):
+                    if path.is_file():
+                        disk_text += path.read_text(encoding="utf-8", errors="ignore")
+                for secret in ("tool-done", "tool run", "Sprint Alpha", "Project Display", "By Path"):
+                    self.assertNotIn(secret, disk_text)
+            finally:
+                first_client.close()
+
+            second_client = McpClient(
+                {"CB_BATON_HISTORY_DIR": history_path, "CB_BATON_ROOTS": project_path}
+            )
+            try:
+                second_client.initialize()
+                listed, err_l = second_client.call_tool(
+                    "cb_list_sessions", {"include_history": True}
+                )
+                self.assertFalse(err_l, listed)
+                rows = [row for row in listed["sessions"] if row["session_id"] == sid]
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0]["historical"])
+                self.assertIsNone(rows[0]["title"])
+
+                # read_session only reads this process's memory: a history entry
+                # that has not been explicitly continued is not visible there.
+                before_restore, err_br = second_client.call_tool(
+                    "cb_read_session", {"session_id": sid}
+                )
+                self.assertTrue(err_br, before_restore)
+                self.assertEqual(before_restore["error"]["code"], "session_not_found")
+                self.assertIn("内存", before_restore["error"]["message"])
+
+                # Renamed workspace titles are memory-only and gone on restart.
+                ws_restarted, _ = second_client.call_tool("cb_list_workspaces", {})
+                restarted_ws = ws_restarted["workspaces"][0]
+                self.assertEqual(restarted_ws["path"], project_path)
+                self.assertEqual(restarted_ws["title"], restarted_ws["name"])
+
+                resumed, err_res = second_client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "message": "second-after-restart",
+                        "session_id": sid,
+                        "wait_timeout_s": 5,
+                    },
+                )
+                self.assertFalse(err_res, resumed)
+                self.assertEqual(resumed["state"], "completed")
+                self.assertIn("second-after-restart", resumed["final_text"])
+                after_restore, err_ar = second_client.call_tool(
+                    "cb_read_session", {"session_id": sid}
+                )
+                self.assertFalse(err_ar, after_restore)
+                self.assertEqual(after_restore["total_messages"], 2)
+                after_json = json.dumps(after_restore, ensure_ascii=False)
+                self.assertNotIn("tool-done", after_json)
+                self.assertNotIn("tool run", after_json)
+                self.assertEqual(
+                    [m["text"] for m in after_restore["messages"] if m["role"] == "user"],
+                    ["second-after-restart"],
+                )
+                self.assertIsNone(after_restore["title"])
+            finally:
+                second_client.close()
+
+    def test_06_cancel_session_drops_queue_without_executing_it(self) -> None:
+        client = McpClient()
+        try:
+            client.initialize()
+            active, _ = client.call_tool(
+                "cb_send", {"message": "[slow:5] Hold-session"}
+            )
+            sid = active["session_id"]
+            queued_one, _ = client.call_tool(
+                "cb_send",
+                {
+                    "message": "After-session-cancel-1",
+                    "session_id": sid,
+                    "mode": "followup",
+                },
+            )
+            queued_two, _ = client.call_tool(
+                "cb_send",
+                {
+                    "message": "After-session-cancel-2",
+                    "session_id": sid,
+                    "mode": "followup",
+                },
+            )
+            cancelled, err = client.call_tool("cb_cancel", {"session_id": sid})
+            self.assertFalse(err, cancelled)
+            self.assertEqual(cancelled["state"], "cancelled")
+            self.assertEqual(
+                set(cancelled["removed_from_queue"]),
+                {queued_one["run_id"], queued_two["run_id"]},
+            )
+            active_wait, _ = client.call_tool(
+                "cb_wait", {"run_id": active["run_id"], "timeout_s": 5}
+            )
+            self.assertEqual(active_wait["ended"][0]["state"], "cancelled")
+            for run_id in (queued_one["run_id"], queued_two["run_id"]):
+                waited, _ = client.call_tool(
+                    "cb_wait", {"run_id": run_id, "timeout_s": 2}
+                )
+                self.assertEqual(waited["ended"][0]["state"], "cancelled")
+                self.assertEqual(waited["ended"][0]["error"]["code"], "queue_cancelled")
+            activity, _ = client.call_tool(
+                "cb_call",
+                {"name": "cb_session_activity", "arguments": {"session_id": sid}},
+            )
+            self.assertFalse(activity["busy"])
+            self.assertEqual(activity["queue_length"], 0)
+            read, _ = client.call_tool("cb_read_session", {"session_id": sid})
+            serialized = json.dumps(read, ensure_ascii=False)
+            self.assertNotIn("After-session-cancel-1", serialized)
+            self.assertNotIn("After-session-cancel-2", serialized)
+        finally:
+            client.close()
+
+
+class InProcessQueueShutdownTests(unittest.TestCase):
+    def test_shutdown_cancels_active_and_queued_without_running_queue(self) -> None:
+        from cb_baton.manager import BatonManager
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-shutdown-") as root_dir:
+            root = str(Path(root_dir).resolve())
+            config = load_config({"CB_BATON_BACKEND": "mock", "CB_BATON_ROOTS": root})
+            self.assertFalse(config.errors, config.errors)
+            manager = BatonManager(config)
+            try:
+                first = manager.send("[slow:5] hold")
+                sid = first["session_id"]
+                queued = manager.send(
+                    "SHUTDOWN_NEVER", session_id=sid, mode="followup"
+                )
+                self.assertTrue(queued.get("queued"), queued)
+                manager.shutdown()
+                with manager.lock:
+                    queued_run = manager._runs[queued["run_id"]]
+                    self.assertEqual(queued_run.state, "cancelled")
+                    self.assertEqual(queued_run.error_code, "server_shutdown")
+                    active_run = manager._runs[first["run_id"]]
+                    self.assertEqual(active_run.state, "cancelled")
+                    self.assertEqual(active_run.error_code, "server_shutdown")
+                    session = manager._sessions[sid]
+                    self.assertEqual(session.queue, [])
+                    self.assertFalse(
+                        any(
+                            "SHUTDOWN_NEVER" in str(message.get("text", ""))
+                            for message in session.transcript
+                        )
+                    )
+            finally:
+                manager.shutdown()
 
 
 if __name__ == "__main__":

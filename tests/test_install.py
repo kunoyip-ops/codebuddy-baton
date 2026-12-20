@@ -288,7 +288,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         result = self.parse_json(first)
         self.assertTrue(result["ok"])
         self.assertEqual(result["version"], installer.TARGET_VERSION)
-        self.assertEqual(result["version"], "0.2.0-beta.1")
+        self.assertEqual(result["version"], "0.2.0-beta.2")
         self.assertEqual(result["codex"]["action"], "added")
         self.assertTrue(Path(result["codex"]["backup"]).is_file())
         self.assertEqual(Path(result["codex"]["backup"]).read_bytes(), manifest_before)
@@ -306,7 +306,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         self.assertEqual(list(self.install_dir.rglob("*.pyc")), [])
         meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["name"], "codebuddy-baton")
-        self.assertEqual(meta["version"], "0.2.0-beta.1")
+        self.assertEqual(meta["version"], "0.2.0-beta.2")
         self.assertEqual(meta["model"], "deepseek-v4.1-flash")
         self.assertEqual(meta["approval"], "native")
         self.assertTrue(meta["codex_registered"])
@@ -366,7 +366,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
         doc = self.parse_json(doctor)
         self.assertTrue(doc["ok"])
-        self.assertEqual(doc["installed_version"], "0.2.0-beta.1")
+        self.assertEqual(doc["installed_version"], "0.2.0-beta.2")
         checks = {c["name"]: c for c in doc["checks"]}
         for name in ("python", "platform", "install", "workspace_home", "wrapper", "cli", "codex", "login"):
             self.assertIn(name, checks)
@@ -870,12 +870,12 @@ class InstallerUpdateTests(InstallerTestBase):
         up = self.parse_json(update)
         self.assertTrue(up["ok"], up)
         self.assertTrue(up["changed"])
-        self.assertEqual(up["version"], "0.2.0-beta.1")
-        self.assertEqual(up["previous_version"], "0.2.0-beta.1")
+        self.assertEqual(up["version"], "0.2.0-beta.2")
+        self.assertEqual(up["previous_version"], "0.2.0-beta.2")
         self.assertEqual((self.install_dir / "cb_baton" / "release_marker.py").read_text(encoding="utf-8"), "# v2 release marker\n")
         new_meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertIn("cb_baton/release_marker.py", new_meta["files"])
-        self.assertEqual(new_meta["version"], "0.2.0-beta.1")
+        self.assertEqual(new_meta["version"], "0.2.0-beta.2")
         tree_backup = Path(up["install_backup"])
         self.assertTrue(tree_backup.is_dir())
         self.assertFalse((tree_backup / "cb_baton" / "release_marker.py").exists())
@@ -914,6 +914,78 @@ class InstallerUpdateTests(InstallerTestBase):
         self.assertEqual(self.codex_config.read_bytes(), config_after_install)
         self.assertEqual(no["codex"]["action"], "unchanged")
 
+    def test_install_supports_hybrid_and_update_preserves_it(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        install = self.run_installer(
+            self.install_args(["--approval", "hybrid", "--no-install-cli", "--json"], cli=cli), env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        installed = self.parse_json(install)
+        self.assertEqual(installed["defaults"]["approval"], "hybrid")
+        self.assertEqual(self.server()["env"]["CB_BATON_APPROVAL"], "hybrid")
+        meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["approval"], "hybrid")
+
+        pkg = self.make_package(self.case_dir / "pkg hybrid update", marker="# hybrid update marker\n")
+        update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"],
+            env=env, script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(update.returncode, 0, update.stderr + update.stdout)
+        updated = self.parse_json(update)
+        self.assertTrue(updated["ok"])
+        self.assertTrue(updated["changed"])
+        self.assertEqual(updated["defaults"]["approval"], "hybrid")
+        self.assertEqual(self.server()["env"]["CB_BATON_APPROVAL"], "hybrid")
+        new_meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(new_meta["approval"], "hybrid")
+
+    def test_update_does_not_lower_approval_protection(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        install = self.run_installer(
+            self.install_args(["--approval", "hybrid", "--no-install-cli", "--json"], cli=cli), env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        # User manually tightened the managed registration to reject.
+        text = self.codex_config.read_text(encoding="utf-8")
+        tightened = text.replace('CB_BATON_APPROVAL = "hybrid"', 'CB_BATON_APPROVAL = "reject"', 1)
+        self.assertNotEqual(tightened, text)
+        self.write_config(tightened)
+
+        pkg = self.make_package(self.case_dir / "pkg approval guard", marker="# approval guard marker\n")
+        update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"],
+            env=env, script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(update.returncode, 0, update.stderr + update.stdout)
+        updated = self.parse_json(update)
+        self.assertTrue(updated["ok"])
+        self.assertEqual(updated["defaults"]["approval"], "reject")
+        self.assertEqual(self.server()["env"]["CB_BATON_APPROVAL"], "reject")
+        meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["approval"], "reject")
+
+        # A stricter recorded mode also wins over a weaker manual registration.
+        reinstall = self.run_installer(
+            self.install_args(["--approval", "reject", "--no-install-cli", "--json"], cli=cli), env=env,
+        )
+        self.assertEqual(reinstall.returncode, 0, reinstall.stderr + reinstall.stdout)
+        text = self.codex_config.read_text(encoding="utf-8").replace(
+            'CB_BATON_APPROVAL = "reject"', 'CB_BATON_APPROVAL = "hybrid"', 1
+        )
+        self.write_config(text)
+        update2 = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"],
+            env=env, script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(update2.returncode, 0, update2.stderr + update2.stdout)
+        updated2 = self.parse_json(update2)
+        self.assertTrue(updated2["ok"])
+        self.assertEqual(updated2["defaults"]["approval"], "reject")
+        self.assertEqual(self.server()["env"]["CB_BATON_APPROVAL"], "reject")
+
     def test_update_without_existing_install_is_refused(self) -> None:
         cp = self.run_installer(["update", "--install-dir", str(self.install_dir), "--json"], env=self.base_env())
         self.assertEqual(cp.returncode, 1)
@@ -942,7 +1014,7 @@ class InstallerUpdateTests(InstallerTestBase):
         allowed_result = self.parse_json(allowed)
         self.assertTrue(allowed_result["ok"])
         self.assertEqual(allowed_result["previous_version"], "9.9.9")
-        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["version"], "0.2.0-beta.1")
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["version"], "0.2.0-beta.2")
 
     def test_update_unlocks_legacy_default_cb_baton_model_with_backup(self) -> None:
         cli = self.make_fake_cli()
@@ -1052,7 +1124,7 @@ class InstallerDoctorTests(InstallerTestBase):
     def test_doctor_reports_truncated_meta_without_crashing(self) -> None:
         self.install_dir.mkdir(parents=True)
         (self.install_dir / "meta.json").write_text(
-            json.dumps({"schema": 1, "name": "codebuddy-baton", "version": "0.2.0-beta.1", "files": {}}),
+            json.dumps({"schema": 1, "name": "codebuddy-baton", "version": "0.2.0-beta.2", "files": {}}),
             encoding="utf-8",
         )
         cp = self.run_installer(["doctor", *self.path_args(), "--json"])
@@ -1158,6 +1230,7 @@ class InstallerUnitTests(unittest.TestCase):
     def test_model_and_approval_validation(self) -> None:
         installer._validate_model_approval("deepseek-v4.1-flash", "native")
         installer._validate_model_approval("x", "reject")
+        installer._validate_model_approval("x", "hybrid")
         with self.assertRaises(installer.InstallError):
             installer._validate_model_approval("", "native")
         with self.assertRaises(installer.InstallError):
@@ -1215,7 +1288,7 @@ class InstallerUnitTests(unittest.TestCase):
     def test_release_version_matches_pyproject(self) -> None:
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(installer.TARGET_VERSION, project["project"]["version"])
-        self.assertEqual(installer.TARGET_VERSION, "0.2.0-beta.1")
+        self.assertEqual(installer.TARGET_VERSION, "0.2.0-beta.2")
         doc = (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
         self.assertIn(installer.TARGET_VERSION, doc)
 

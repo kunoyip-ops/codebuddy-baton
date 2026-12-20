@@ -4,9 +4,9 @@
 
 Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact result in the same conversation. Baton bridges MCP and ACP over stdio. It needs no desktop automation or persistent login terminal.
 
-**main** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
+**v0.2.0-beta.2** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
 
-> Personal and internal business use is permitted, including commercial use of independent work products. External redistribution of Baton or derivatives must be free and include complete source. Sales, paid bundles and paid hosting require separate written permission. The installation commands below target [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE), which remains under Apache-2.0.
+> Personal and internal business use is permitted, including commercial use of independent work products. External redistribution of Baton or derivatives must be free and include complete source. Sales, paid bundles and paid hosting require separate written permission. The previous release [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE) remains under Apache-2.0.
 
 ## Why CodeBuddy Baton?
 
@@ -19,7 +19,7 @@ Baton lets Codex plan and review while CodeBuddy executes in a separate session.
 ## Install with an agent (copy this prompt)
 
 ```text
-Please fetch v0.2.0-beta.1 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
+Please fetch v0.2.0-beta.2 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
 ```
 
 ## Quick start
@@ -34,12 +34,12 @@ Requires Git and Python 3.11+. Run in an empty directory.
 
 **macOS**
 ```sh
-git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
 ```
 
 **Windows PowerShell**
 ```powershell
-git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git
+git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git
 if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
 ```
 
@@ -94,3 +94,18 @@ From a Git checkout, run the offline suite with `python3 -m unittest discover -s
 ### Optional session recovery
 
 Set `CB_BATON_HISTORY_DIR` to a dedicated private directory outside workspaces. Use `cb_list_sessions(include_history=true)` and explicitly pass a previous `session_id`. Baton records metadata only. Recovery depends on CLI support for session/load. [Recovery details in Chinese](docs/history.md)
+
+## Local session controls
+
+Use `message` and `reasoning_effort` as aliases for `task` and `effort`. With an explicit `session_id`, set `mode: "followup"` to queue up to 16 messages in order. Failure or cancellation of the active turn clears pending work. In-flight steering is unsupported.
+
+Use `cb_read_session` for recent in-memory messages and `cb_list_sessions` with `query` to search. Through `cb_call`, list runs, inspect activity, edit or remove queued messages, and change display titles for the current process. See [the comparison in Chinese](docs/parity.md).
+
+Optional `hybrid` approval allows eligible document reads and small new document writes. Other permission requests need human review. See [approval details](docs/approval.md).
+
+## Beta 2 controls
+
+- With `interactive=true`, answer a pending question via `cb_call` → `cb_answer`. Answers never grant permissions.
+- `checks` runs allowed checks after success. Each command requires explicit human approval.
+- `team=true` requests swarm mode. The CLI decides whether to create teammates.
+- `mode=interrupt` sends a replacement after confirmed cancellation. It cannot undo completed actions. Use `followup` to queue instead.

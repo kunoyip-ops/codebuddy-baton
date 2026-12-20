@@ -17,7 +17,7 @@ from .history import validate_history_dir
 from .models import DEFAULT_MODEL, validate_effort_value, validate_model_value
 
 BACKEND_MODES = ("auto", "acp", "mock")
-APPROVAL_MODES = ("reject", "native")
+APPROVAL_MODES = ("reject", "native", "hybrid")
 DEFAULT_CLI_ARGS = ("--acp",)
 
 
@@ -60,6 +60,8 @@ class Config:
     help_timeout_s: float = 10.0
     history_dir: Path | None = None
     history_error: str | None = None
+    max_interactive_rounds: int = 8
+    max_question_chars: int = 4000
 
     @property
     def cli_usable(self) -> bool:
@@ -99,6 +101,7 @@ class Config:
         *,
         model: str | None = None,
         effort: str | None = None,
+        team: bool = False,
     ) -> tuple[list[str], dict[str, str]]:
         """Return (argv, extra_env) for the resolved backend.
 
@@ -111,6 +114,8 @@ class Config:
         flags = ["--model", resolved_model]
         if resolved_effort is not None:
             flags.extend(["--effort", resolved_effort])
+        if team:
+            flags.extend(["--swarm", "--subagent-permission-mode", "default"])
         if self.backend == "mock":
             env = {"PYTHONUNBUFFERED": "1", "CB_MOCK_STATE_DIR": mock_state_dir}
             return [self.mock_python, self.mock_script, "--acp", *flags], env
@@ -293,6 +298,8 @@ def _parse_cli(
             if "--acp" not in args:
                 args_problem = "CB_BATON_CLI_ARGS_JSON 必须包含 --acp"
             base_args, cli_model, cli_effort, arg_errors = _strip_model_effort_args(args)
+            for flag_problem in _find_team_args(base_args):
+                arg_errors.append(flag_problem)
             if arg_errors:
                 detail = "; ".join(arg_errors)
                 args_problem = f"{args_problem}; {detail}" if args_problem else detail
@@ -349,6 +356,23 @@ def _parse_cli(
     if args_problem:
         return raw, tuple(args), args_problem, base_args, cli_model, cli_effort, arg_errors
     return raw, tuple(args), None, base_args, cli_model, cli_effort, arg_errors
+
+
+def _find_team_args(args: list[str]) -> list[str]:
+    """Refuse team flags in global CLI args so sessions cannot mix modes."""
+    problems: list[str] = []
+    for arg in args:
+        if arg == "--swarm" or arg.startswith("--swarm="):
+            problems.append(
+                "CB_BATON_CLI_ARGS_JSON 不能包含 --swarm；请用 team=true 为新 ACP 会话显式请求"
+            )
+        elif arg == "--subagent-permission-mode" or arg.startswith(
+            "--subagent-permission-mode="
+        ):
+            problems.append(
+                "CB_BATON_CLI_ARGS_JSON 不能包含 --subagent-permission-mode；请用 team=true 按新会话请求"
+            )
+    return problems
 
 
 def _parse_workspace_home(
@@ -433,7 +457,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
 
     approval_mode = env.get("CB_BATON_APPROVAL", "reject").strip().lower() or "reject"
     if approval_mode not in APPROVAL_MODES:
-        errors.append("CB_BATON_APPROVAL 必须是 reject 或 native")
+        errors.append("CB_BATON_APPROVAL 必须是 reject、native 或 hybrid")
         approval_mode = "invalid"
     approval_timeout_s = _float_env(env, "CB_BATON_APPROVAL_TIMEOUT_S", 120.0, errors, 0.05)
 
@@ -451,6 +475,8 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     max_task_chars = _int_env(env, "CB_BATON_MAX_TASK_CHARS", 120000, errors, 100)
     max_line_bytes = _int_env(env, "CB_BATON_MAX_LINE_BYTES", 4 * 1024 * 1024, errors, 1024)
     help_timeout_s = _float_env(env, "CB_BATON_HELP_TIMEOUT_S", 10.0, errors, 0.05)
+    max_interactive_rounds = _int_env(env, "CB_BATON_MAX_INTERACTIVE_ROUNDS", 8, errors, 1)
+    max_question_chars = _int_env(env, "CB_BATON_MAX_QUESTION_CHARS", 4000, errors, 200)
     debug = _bool_env(env, "CB_BATON_DEBUG", False)
 
     mock_script = str(Path(__file__).resolve().with_name("mock_acp.py"))
@@ -494,4 +520,6 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         help_timeout_s=help_timeout_s,
         history_dir=history_dir,
         history_error=history_error,
+        max_interactive_rounds=max_interactive_rounds,
+        max_question_chars=max_question_chars,
     )

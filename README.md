@@ -4,9 +4,9 @@
 
 把 Codex 的任务交给本机 CodeBuddy Code CLI，在原对话收取结果。Baton 通过 stdio 连接 MCP 与 ACP，无需操控桌面、模拟输入或保持登录终端开启。
 
-**main** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
+**v0.2.0-beta.2** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
 
-> 允许个人和企业内部使用，独立工作成果可商用。对外分发 Baton 或其衍生版本须免费并提供完整源码；销售、付费捆绑或提供收费服务须另获书面授权。下方安装命令指向已发布的 [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE)，该版本仍适用 Apache-2.0。
+> 允许个人和企业内部使用，独立工作成果可商用。对外分发 Baton 或其衍生版本须免费并提供完整源码；销售、付费捆绑或提供收费服务须另获书面授权。旧版 [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE)，该版本仍适用 Apache-2.0。
 
 ## 为什么做 CodeBuddy Baton？
 
@@ -19,7 +19,7 @@ Baton 让 Codex 负责拆分任务和验收，让 CodeBuddy 在独立会话里�
 ## 让 Agent 安装（复制这一句话）
 
 ```text
-请从 https://github.com/kunoyip-ops/codebuddy-baton 获取 v0.2.0-beta.1，检查本机依赖并按系统运行对应安装脚本，将 CodeBuddy Baton 注册到 Codex，保留现有配置和审批设置，遇到登录或授权时停下来让我操作，最后运行 doctor 并告诉我检查结果。
+请从 https://github.com/kunoyip-ops/codebuddy-baton 获取 v0.2.0-beta.2，检查本机依赖并按系统运行对应安装脚本，将 CodeBuddy Baton 注册到 Codex，保留现有配置和审批设置，遇到登录或授权时停下来让我操作，最后运行 doctor 并告诉我检查结果。
 ```
 
 ## 快速开始
@@ -34,12 +34,12 @@ Baton 让 Codex 负责拆分任务和验收，让 CodeBuddy 在独立会话里�
 
 **macOS**
 ```sh
-git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
 ```
 
 **Windows PowerShell**
 ```powershell
-git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git
+git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git
 if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
 ```
 
@@ -74,8 +74,9 @@ bash install.sh
 | 查找本进程会话 | `cb_list_sessions` |
 | 发送并等待 | `cb_dispatch` |
 | 长任务 | `cb_send` → `cb_wait`，用 `cb_status` 查看状态、`cb_cancel` 取消 |
+| 回看与排队 | `cb_read_session` 回看内存最近消息；显式 `session_id` 忙时 `cb_send`/`cb_dispatch` 带 `mode:"followup"` 进入每会话 16 条有界 FIFO；`cb_call` 白名单代理 `cb_list_runs`、`cb_session_activity`、`cb_update_queued`、`cb_rename_session`、`cb_rename_workspace` |
 
-默认模型为 `deepseek-v4.1-flash`。新会话可传 `model` 和 `effort`。实际可用性取决于 CLI、账号与模型。等待超时后用原 run_id 继续等待，避免重复派单。检查任务的 state 和 error，MCP 调用成功不等于任务成功。
+默认模型为 `deepseek-v4.1-flash`。新会话可传 `model` 和 `effort`（也可用 `reasoning_effort` 别名），任务文本可用 `message` 别名；别名同时给出且不一致会拒绝。实际可用性取决于 CLI、账号与模型。等待超时后用原 run_id 继续等待，避免重复派单。检查任务的 state 和 error，MCP 调用成功不等于任务成功。排队只在前一任务成功完成后继续，取消/失败/审批拒绝/关闭会丢弃队列；`steer` 不支持并明确拒绝。与 dsh-baton 的字段、行为差异和不支持项见[功能对齐说明](docs/parity.md)。
 
 ## 权限与运行边界
 
@@ -94,3 +95,11 @@ bash install.sh
 ### 可选的跨进程恢复
 
 将 `CB_BATON_HISTORY_DIR` 指向工作区之外的独立私有目录。用 `cb_list_sessions(include_history=true)` 查找历史会话，再显式传入 `session_id`。Baton 只保存必要元数据，实际恢复依赖 CLI 的 session/load 能力。[会话恢复说明](docs/history.md)
+
+## Beta 2 新功能
+
+- `interactive=true` 允许任务暂停提问。用 `cb_call` 调用 `cb_answer` 提交答案，不能代替权限审批。
+- `checks` 指定验收命令。任务成功后，每条命令都需要本人确认。
+- `team=true` 请求 CLI 以 swarm 模式启动，实际组队由 CLI 决定。
+- `mode=interrupt` 在旧回合确认取消后续发，已执行的操作不会回滚。需要按顺序追加时使用 `followup`。
+- 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建。[完整对照](docs/parity.md)
