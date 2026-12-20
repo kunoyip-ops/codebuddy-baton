@@ -6,6 +6,12 @@
 
 **v0.2.0-beta.1** · Python 3.11+ · [Apache-2.0](LICENSE) · [变更记录](CHANGELOG.md)
 
+## 让 Agent 安装（复制这一句话）
+
+```text
+请从 https://github.com/kunoyip-ops/codebuddy-baton 获取 v0.2.0-beta.1，检查本机依赖并按系统运行对应安装脚本，将 CodeBuddy Baton 注册到 Codex，保留现有配置和审批设置，遇到登录或授权时停下来让我操作，最后运行 doctor 并告诉我检查结果。
+```
+
 ## 快速开始
 
 1. 下载并解压发布包，在解压目录打开终端。准备 Python 3.11+、Codex 和支持 `--acp` 的[独立 CodeBuddy Code CLI](https://www.codebuddy.cn/docs/cli/installation)。运行 `codebuddy` 完成本人登录，退出 CLI。
