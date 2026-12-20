@@ -1,5 +1,7 @@
 # CodeBuddy Baton
 
+免点授权：安装或更新时指定 `--approval hybrid --approval-channel silent --preauth project`，重启 MCP。仅自动放行项目规则内操作，其他直接拒绝，不弹窗；需要逐条审批的 checks 不执行。
+
 **简体中文** · [English](README_EN.md)
 
 把 Codex 的任务交给本机 CodeBuddy Code CLI，在原对话收取结果。Baton 通过 stdio 连接 MCP 与 ACP，无需操控桌面、模拟输入或保持登录终端开启。
@@ -96,10 +98,27 @@ bash install.sh
 
 将 `CB_BATON_HISTORY_DIR` 指向工作区之外的独立私有目录。用 `cb_list_sessions(include_history=true)` 查找历史会话，再显式传入 `session_id`。Baton 只保存必要元数据，实际恢复依赖 CLI 的 session/load 能力。[会话恢复说明](docs/history.md)
 
+## 原地派单与效率统计
+
+需要 CodeBuddy 直接在当前项目目录修改并自测时，显式传 `delivery:"in_place"`；`expected_cwd` 只做规范化后的精确匹配校验，不扩权、不创建目录，不符会在派单前拒绝：
+
+```json
+{"task":"修复解析缺陷并运行相关测试","cwd":"/abs/project","delivery":"in_place","expected_cwd":"/abs/project"}
+```
+
+`in_place` 会在原任务后追加交付约定：仅在当前 cwd 修改并自测，只回变更/证据/阻塞；审批被拒或受阻即停、不重试不绕过、不回传完整源码。省略时保持原默认行为。用 `cb_send` 时配合返回的 `run_id` 调用 `cb_wait`。
+
+通过 `cb_call` 调用 `cb_usage`、`cb_usage_report`、`cb_task_summary` 可查询效率统计（只读本进程内存，不写盘）。口径：
+
+- 派单按内存中保留的 run 统计；结果字符数是最终文本字符数（不是 token）；耗时按 `completed`/`cancelled`/`timed_out`/`failed` 分桶。
+- 工具分类按调用 `kind`/`name`；审批只统计 `reason`/`decision`，不记录目标或参数。
+- CLI usage 每个 run 只保留最新快照（`used`/`size` 与 `cost` 金额/币种），不跨 run 累计上下文快照，不计算或声称节省比例；费用按币种分桶。
+- 不保存提示词、结果正文、工具原文或凭证正文。完整说明见 [docs/efficiency.md](docs/efficiency.md)。
+
 ## Beta 2 新功能
 
 - `interactive=true` 允许任务暂停提问。用 `cb_call` 调用 `cb_answer` 提交答案，不能代替权限审批。
 - `checks` 指定验收命令。任务成功后，每条命令都需要本人确认。
 - `team=true` 请求 CLI 以 swarm 模式启动，实际组队由 CLI 决定。
 - `mode=interrupt` 在旧回合确认取消后续发，已执行的操作不会回滚。需要按顺序追加时使用 `followup`。
-- 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建。[完整对照](docs/parity.md)
+- 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建；`CB_BATON_PREAUTH=project`（默认关闭，仅 hybrid+client）可 opt-in 方案D项目预授权（源码 Read/新建小 Write/唯一精确 Edit 与极小只读 ls/find/head，git 保持人工）。[完整对照](docs/parity.md)

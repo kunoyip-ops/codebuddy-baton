@@ -18,6 +18,8 @@ from .models import DEFAULT_MODEL, validate_effort_value, validate_model_value
 
 BACKEND_MODES = ("auto", "acp", "mock")
 APPROVAL_MODES = ("reject", "native", "hybrid")
+APPROVAL_CHANNELS = ("auto", "client", "silent")
+PREAUTH_MODES = ("off", "project")
 DEFAULT_CLI_ARGS = ("--acp",)
 
 
@@ -62,6 +64,8 @@ class Config:
     history_error: str | None = None
     max_interactive_rounds: int = 8
     max_question_chars: int = 4000
+    approval_channel: str = "auto"
+    preauth: str = "off"
 
     @property
     def cli_usable(self) -> bool:
@@ -459,6 +463,16 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     if approval_mode not in APPROVAL_MODES:
         errors.append("CB_BATON_APPROVAL 必须是 reject、native 或 hybrid")
         approval_mode = "invalid"
+    approval_channel = (
+        env.get("CB_BATON_APPROVAL_CHANNEL", "auto").strip().lower() or "auto"
+    )
+    if approval_channel not in APPROVAL_CHANNELS:
+        errors.append("CB_BATON_APPROVAL_CHANNEL 必须是 auto、client 或 silent")
+        approval_channel = "invalid"
+    preauth = env.get("CB_BATON_PREAUTH", "off").strip().lower() or "off"
+    if preauth not in PREAUTH_MODES:
+        errors.append("CB_BATON_PREAUTH 必须是 off 或 project")
+        preauth = "invalid"
     approval_timeout_s = _float_env(env, "CB_BATON_APPROVAL_TIMEOUT_S", 120.0, errors, 0.05)
 
     init_timeout_s = _float_env(env, "CB_BATON_INIT_TIMEOUT_S", 60.0, errors, 0.05)
@@ -522,4 +536,6 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         history_error=history_error,
         max_interactive_rounds=max_interactive_rounds,
         max_question_chars=max_question_chars,
+        approval_channel=approval_channel,
+        preauth=preauth,
     )

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import approval, hybrid, interactive
+from . import approval, efficiency, hybrid, interactive
 from . import __version__
 from .acp import AcpProcess
 from .config import Config
@@ -50,7 +50,11 @@ MAX_RUN_LIST_LIMIT = 100
 MAX_DISPLAY_TITLE_CHARS = 200
 MAX_TEXT_MESSAGES = 8
 MAX_TOOL_ENTRIES = 64
+# Human-readable params_text is capped by characters, while the complete
+# rawInput is retained separately up to a canonical UTF-8 byte bound so the
+# 64 KiB project pre-authorization policy is not gated by the display limit.
 MAX_APPROVAL_RAW_CHARS = 6000
+MAX_APPROVAL_RAW_BYTES = 512 * 1024
 MAX_APPROVAL_TITLE_CHARS = 300
 MAX_APPROVAL_TARGET_CHARS = 500
 INTERRUPT_PENDING_STATE = "pending_interrupt"
@@ -144,16 +148,56 @@ class InterruptCooldown:
     timer: threading.Timer | None = None
 
 
-def _safe_display(value: Any, max_len: int) -> str | None:
+def _safe_display_status(value: Any, max_len: int) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, "missing"
     if not isinstance(value, str):
-        return None
+        return None, "invalid"
     value = value.strip()
-    if not value or len(value) > max_len:
-        return None
+    if not value:
+        return None, "missing"
+    if len(value) > max_len:
+        return None, "too_long"
     for ch in value:
         if ord(ch) < 32 or ord(ch) == 127:
-            return None
-    return value
+            return None, "invalid"
+    return value, None
+
+
+_DETAIL_DISPLAY_REASONS = {
+    "missing": "details_missing",
+    "too_long": "details_too_long",
+    "invalid": "details_invalid",
+}
+
+
+def _safe_display_reason(
+    value: Any, max_len: int
+) -> tuple[str | None, str | None]:
+    safe, reason = _safe_display_status(value, max_len)
+    if reason is None:
+        return safe, None
+    return None, _DETAIL_DISPLAY_REASONS.get(reason, "details_invalid")
+
+
+def _safe_display(value: Any, max_len: int) -> str | None:
+    safe, _reason = _safe_display_status(value, max_len)
+    return safe
+
+
+def _canonical_raw_bytes(value: Any) -> bytes | None:
+    """Return canonical compact UTF-8 JSON bytes, or None when not JSON-safe."""
+    try:
+        text = json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return text.encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return None
 
 
 def _merge_tool_details(base: dict[str, Any] | None, update: dict[str, Any]) -> dict[str, Any]:
@@ -166,6 +210,7 @@ def _merge_tool_details(base: dict[str, Any] | None, update: dict[str, Any]) -> 
     if "rawInput" in update and update["rawInput"] is not None:
         merged["rawInput"] = update["rawInput"]
         merged.pop("_rawInputTooLarge", None)
+        merged.pop("_rawInputInvalid", None)
     locations = update.get("locations")
     if isinstance(locations, list) and locations:
         merged["locations"] = locations[:10]
@@ -181,16 +226,144 @@ def _store_tool_details(
     target: "OrderedDict[str, dict[str, Any]]", tool_id: str, update: dict[str, Any]
 ) -> None:
     key = tool_id[:160]
-    merged = _merge_tool_details(target.get(key), update)
+    previous = target.get(key)
+    previous_dict = previous if isinstance(previous, dict) else {}
+    previous_was_placeholder = previous_dict.get("_rawInputPlaceholder") is True
+    previous_was_streaming = previous_dict.get("_rawInputStreaming") is True
+    previous_was_frozen = previous_dict.get("_rawInputFrozen") is True
+    previous_conflict = previous_dict.get("_rawInputConflict") is True
+    update_is_dict = isinstance(update, dict)
+    status = update.get("status") if update_is_dict else None
+    update_has_raw = bool(
+        update_is_dict
+        and "rawInput" in update
+        and update.get("rawInput") is not None
+    )
+    update_raw = update.get("rawInput") if update_has_raw else None
+    previous_has_raw = bool(isinstance(previous, dict) and "rawInput" in previous)
+
+    def _prefix_growth(old: Any, new: Any) -> bool:
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return False
+        for field, old_value in old.items():
+            if field not in new:
+                return False
+            new_value = new[field]
+            if isinstance(old_value, str):
+                if not isinstance(new_value, str) or not new_value.startswith(old_value):
+                    return False
+            else:
+                old_bytes = _canonical_raw_bytes(old_value)
+                new_bytes = _canonical_raw_bytes(new_value)
+                if old_bytes is None or new_bytes is None or old_bytes != new_bytes:
+                    return False
+        return True
+
+    conflict = previous_conflict
+    # Only an initial in_progress {} placeholder may enter prefix-growth mode,
+    # and only before/at pending completion.  Once pending is seen, or after
+    # any real value, changes must be exact.
+    stream_status_ok = status in (None, "in_progress", "pending")
+    if previous_has_raw and update_has_raw:
+        previous_bytes = _canonical_raw_bytes(previous.get("rawInput"))
+        update_bytes = _canonical_raw_bytes(update_raw)
+        if (
+            previous_bytes is None
+            or update_bytes is None
+            or previous_bytes != update_bytes
+        ):
+            if previous_was_frozen:
+                conflict = True
+            elif previous_was_placeholder:
+                if not (
+                    stream_status_ok
+                    and isinstance(update_raw, dict)
+                    and _prefix_growth(previous.get("rawInput"), update_raw)
+                ):
+                    conflict = True
+            elif previous_was_streaming:
+                if not (
+                    stream_status_ok
+                    and _prefix_growth(previous.get("rawInput"), update_raw)
+                ):
+                    conflict = True
+            else:
+                conflict = True
+    elif not previous_has_raw and update_has_raw and previous is not None:
+        if previous_was_frozen or previous_was_streaming:
+            conflict = True
+
+    merged = _merge_tool_details(previous, update)
     merged["toolCallId"] = tool_id
+    merged.pop("_rawInputPlaceholder", None)
+    merged.pop("_rawInputStreaming", None)
+    merged.pop("_rawInputFrozen", None)
+    if conflict:
+        merged["_rawInputConflict"] = True
     if "rawInput" in merged:
-        try:
-            size = len(json.dumps(merged["rawInput"], ensure_ascii=False, separators=(",", ":")))
-        except (TypeError, ValueError):
-            size = MAX_APPROVAL_RAW_CHARS + 1
-        if size > MAX_APPROVAL_RAW_CHARS:
+        raw_bytes = _canonical_raw_bytes(merged["rawInput"])
+        if raw_bytes is None:
             merged.pop("rawInput", None)
+            merged.pop("_rawInputTooLarge", None)
+            merged["_rawInputInvalid"] = True
+        elif len(raw_bytes) > MAX_APPROVAL_RAW_BYTES:
+            merged.pop("rawInput", None)
+            merged.pop("_rawInputInvalid", None)
             merged["_rawInputTooLarge"] = True
+        else:
+            try:
+                merged["rawInput"] = json.loads(raw_bytes.decode("utf-8"))
+            except (TypeError, ValueError, UnicodeError, RecursionError):
+                merged.pop("rawInput", None)
+                merged.pop("_rawInputTooLarge", None)
+                merged["_rawInputInvalid"] = True
+            else:
+                merged.pop("_rawInputTooLarge", None)
+                merged.pop("_rawInputInvalid", None)
+
+    placeholder = False
+    streaming = False
+    frozen = previous_was_frozen
+    if not conflict:
+        if previous is None:
+            if (
+                update_is_dict
+                and status == "in_progress"
+                and isinstance(update.get("rawInput"), dict)
+                and not update.get("rawInput")
+            ):
+                # CodeBuddy 2.191.3 may announce a tool with an initial
+                # in_progress empty object before later streaming frames.
+                placeholder = True
+            elif status == "pending":
+                frozen = True
+        elif previous_was_placeholder:
+            if status == "pending" and update_has_raw:
+                frozen = True
+            elif update_has_raw and not (
+                isinstance(update.get("rawInput"), dict)
+                and not update.get("rawInput")
+            ):
+                streaming = True
+            else:
+                placeholder = True
+        elif previous_was_streaming:
+            if status == "pending" and update_has_raw:
+                frozen = True
+            else:
+                streaming = True
+        elif previous_was_frozen:
+            frozen = True
+        elif status == "pending":
+            frozen = True
+    elif status == "pending" and update_has_raw:
+        frozen = True
+    if placeholder:
+        merged["_rawInputPlaceholder"] = True
+    if streaming:
+        merged["_rawInputStreaming"] = True
+    if frozen:
+        merged["_rawInputFrozen"] = True
     target[key] = merged
     if len(target) > MAX_TOOL_ENTRIES:
         target.popitem(last=False)
@@ -385,6 +558,8 @@ class Run:
         checks: list[str] | None = None,
         interactive_enabled: bool = False,
         mode: str | None = None,
+        delivery: str | None = None,
+        expected_cwd: str | None = None,
     ):
         self.manager = manager
         self.session = session
@@ -392,6 +567,10 @@ class Run:
         self.prompt_text = prompt_text
         self.prompt_preview = prompt_text[:200]
         self.prompt_chars = prompt_chars
+        self.delivery = delivery
+        self.expected_cwd = expected_cwd
+        self.approval_reminder: str | None = None
+        self.approval_failure_streak = 0
         self.state = "queued"
         self.created_at = time.monotonic()
         self.created_wall = time.time()
@@ -419,6 +598,8 @@ class Run:
         self.pending_approval: PendingApproval | None = None
         self.tool_details: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
         self.client_context: Any = None
+        self.wait_contexts: list[dict[str, Any]] = []
+        self.approval_client_context: Any = None
         self.checks: list[str] = list(checks or [])
         self.checks_results: list[dict[str, Any]] | None = None
         self.checks_running = False
@@ -606,6 +787,7 @@ class BatonManager:
         self._sessions: "OrderedDict[str, Session]" = OrderedDict()
         self._runs: "OrderedDict[str, Run]" = OrderedDict()
         self._acp_sessions: dict[AcpProcess, Session] = {}
+        self._approval_failure_streaks: dict[str, int] = {}
         self._model_catalog_lock = threading.Lock()
         self._model_catalog: dict[str, Any] | None = None
         self._history_store = (
@@ -1092,6 +1274,37 @@ class BatonManager:
         if self._validate_dynamic_managed_path(p, resolved, register=True):
             return str(resolved)
         raise BatonError("root_not_allowed", f"cwd 不在工作区白名单内: {resolved}")
+
+    def _check_expected_cwd(self, expected_key: str | None, actual_cwd: str) -> None:
+        efficiency.assert_expected_cwd(expected_key, actual_cwd)
+
+    def _find_duplicate_run_locked(self, cwd: str, text: str) -> Run | None:
+        key = efficiency.task_key(text)
+        if not key:
+            return None
+        cwd_key = efficiency.path_match_key(cwd)
+        for run in self._runs.values():
+            if run.state in TERMINAL_STATES:
+                continue
+            if efficiency.path_match_key(run.session.cwd) != cwd_key:
+                continue
+            if efficiency.task_key(run.prompt_text) == key:
+                return run
+        return None
+
+    def _check_duplicate_task_locked(self, cwd: str, text: str) -> None:
+        existing = self._find_duplicate_run_locked(cwd, text)
+        if existing is not None:
+            raise BatonError(
+                "duplicate_task",
+                efficiency.duplicate_task_message(
+                    existing.run_id, existing.session.session_id, existing.state
+                ),
+            )
+
+    def _check_duplicate_for_project(self, cwd: str, text: str) -> None:
+        with self.lock:
+            self._check_duplicate_task_locked(cwd, text)
 
     def _ensure_workspace_by_name(self, name: Any, *, create: bool) -> tuple[str, str, bool]:
         name = _validate_workspace_name(name)
@@ -1730,12 +1943,13 @@ class BatonManager:
                 return
             run.apply_update(update, params)
 
-    def _approval_details(
+    def _approval_data(
         self, session: Session, merged: dict[str, Any]
     ) -> tuple[dict[str, Any] | None, str | None]:
-        tool_call_id = _safe_display(merged.get("toolCallId"), 120)
+        """Validate complete bounded data independently of the display cap."""
+        tool_call_id, reason = _safe_display_reason(merged.get("toolCallId"), 120)
         if tool_call_id is None:
-            return None, "details_missing"
+            return None, reason or "details_missing"
         operation: str | None = None
         for field, limit in (
             ("title", MAX_APPROVAL_TITLE_CHARS),
@@ -1747,65 +1961,124 @@ class BatonManager:
             raw_value = merged.get(field)
             if isinstance(raw_value, str) and not raw_value.strip():
                 continue
-            safe = _safe_display(raw_value, limit)
+            safe, reason = _safe_display_reason(raw_value, limit)
             if safe is None:
-                return None, "details_incomplete"
+                return None, reason or "details_invalid"
             operation = safe
             break
         if operation is None:
             return None, "details_missing"
-        if merged.get("_rawInputTooLarge"):
+        if merged.get("_rawInputConflict") is True:
+            return None, "details_conflict"
+        if (
+            merged.get("_rawInputPlaceholder") is True
+            or merged.get("_rawInputStreaming") is True
+        ):
             return None, "details_incomplete"
+        if merged.get("_rawInputTooLarge") is True:
+            return None, "details_too_long"
+        if merged.get("_rawInputInvalid") is True:
+            return None, "details_invalid"
         if "rawInput" not in merged or merged.get("rawInput") is None:
             return None, "details_missing"
         raw_input = merged.get("rawInput")
         if not isinstance(raw_input, (dict, list, str)):
-            return None, "details_missing"
+            return None, "details_invalid"
         if isinstance(raw_input, str):
             if not raw_input.strip():
                 return None, "details_missing"
         elif not raw_input:
             return None, "details_missing"
+        raw_bytes = _canonical_raw_bytes(raw_input)
+        if raw_bytes is None:
+            return None, "details_invalid"
+        if len(raw_bytes) > MAX_APPROVAL_RAW_BYTES:
+            return None, "details_too_long"
         try:
-            params_text = json.dumps(raw_input, ensure_ascii=False, indent=2, sort_keys=True)
-        except (TypeError, ValueError):
-            return None, "details_missing"
-        if len(params_text) > MAX_APPROVAL_RAW_CHARS:
-            return None, "details_incomplete"
+            raw_input = json.loads(raw_bytes.decode("utf-8"))
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            return None, "details_invalid"
 
-        target_raw: Any = None
+        location_target: str | None = None
         locations = merged.get("locations")
         if isinstance(locations, list):
             for loc in locations:
                 if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip():
-                    target_raw = loc["path"]
+                    location_target = loc["path"]
                     break
-        if target_raw is None and isinstance(raw_input, dict):
+        raw_target: str | None = None
+        if isinstance(raw_input, dict):
             for key in _TARGET_KEYS:
-                if key in raw_input and isinstance(raw_input[key], str) and raw_input[key].strip():
-                    target_raw = raw_input[key]
+                if key not in raw_input:
+                    continue
+                candidate = raw_input[key]
+                if isinstance(candidate, str) and candidate.strip():
+                    raw_target = candidate
                     break
-        if target_raw is None and isinstance(raw_input, str) and raw_input.strip():
-            target_raw = raw_input
+                if candidate is not None and not isinstance(candidate, str):
+                    return None, "details_invalid"
+        elif isinstance(raw_input, str) and raw_input.strip():
+            raw_target = raw_input
+        if (
+            location_target is not None
+            and raw_target is not None
+            and location_target.strip() != raw_target.strip()
+        ):
+            return None, "details_conflict"
+        target_raw: Any = location_target if location_target is not None else raw_target
         if target_raw is None:
             return None, "details_missing"
-        target = _safe_display(target_raw, MAX_APPROVAL_TARGET_CHARS)
+        target, reason = _safe_display_reason(target_raw, MAX_APPROVAL_TARGET_CHARS)
         if target is None:
-            return None, "details_incomplete"
-        cwd = _safe_display(session.cwd, 600)
+            return None, reason or "details_invalid"
+        cwd, reason = _safe_display_reason(session.cwd, 600)
         if cwd is None:
-            return None, "details_incomplete"
+            return None, reason or "details_invalid"
         kind = _safe_display(merged.get("kind"), 80)
         name = _safe_display(merged.get("name"), 120)
         return {
             "tool_call_id": tool_call_id,
             "operation": operation,
             "target": target,
-            "params_text": params_text,
+            "raw_input": raw_input,
             "cwd": cwd,
             "kind": kind,
             "name": name,
         }, None
+
+    def _approval_display(
+        self, data: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Render the complete parameters for a human, never truncated."""
+        try:
+            params_text = json.dumps(
+                data["raw_input"],
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            return None, "details_invalid"
+        if len(params_text) > MAX_APPROVAL_RAW_CHARS:
+            return None, "details_too_long"
+        return {
+            "tool_call_id": data["tool_call_id"],
+            "operation": data["operation"],
+            "target": data["target"],
+            "params_text": params_text,
+            "cwd": data["cwd"],
+            "kind": data["kind"],
+            "name": data["name"],
+        }, None
+
+    def _approval_details(
+        self, session: Session, merged: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        data, reason = self._approval_data(session, merged)
+        if data is None:
+            return None, reason
+        return self._approval_display(data)
 
     def _reject_permission_locked(
         self,
@@ -1858,6 +2131,105 @@ class BatonManager:
         if pending is not None:
             pending.cancel_event.set()
 
+    def _client_channel(self) -> bool:
+        return self.config.approval_channel == "client"
+
+    def _client_form_available(self) -> bool:
+        caps = self._client_capabilities_snapshot()
+        return bool(caps.get("initialized") and caps.get("form_elicitation"))
+
+    def _eligible_client_context_locked(self, run: Run) -> dict[str, Any] | None:
+        context = getattr(run, "client_context", None)
+        if (
+            isinstance(context, dict)
+            and context.get("active") is True
+            and context.get("tool") == "cb_dispatch"
+        ):
+            return context
+        for item in list(getattr(run, "wait_contexts", []) or []):
+            if (
+                isinstance(item, dict)
+                and item.get("active") is True
+                and item.get("tool") == "cb_wait"
+            ):
+                return item
+        return None
+
+    def _wait_for_client_context(
+        self,
+        run: Run,
+        cancel_event: threading.Event,
+        deadline: float,
+        *,
+        pending: PendingApproval | None = None,
+        active_check: Any = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        with self.cond:
+            while True:
+                if cancel_event.is_set():
+                    return None, "elicitation_cancelled"
+                if self._shutting_down:
+                    return None, "elicitation_cancelled"
+                if pending is not None and (
+                    run.state in TERMINAL_STATES
+                    or run.pending_approval is not pending
+                ):
+                    return None, "elicitation_expired"
+                if active_check is not None and not active_check():
+                    if cancel_event.is_set():
+                        return None, "elicitation_cancelled"
+                    return None, "elicitation_expired"
+                context = self._eligible_client_context_locked(run)
+                if context is not None:
+                    return context, None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, "elicitation_timeout"
+                self.cond.wait(min(remaining, 0.05))
+
+    def _invoke_client_elicitation(
+        self,
+        run: Run,
+        context: dict[str, Any],
+        spec: approval.DialogSpec,
+        cancel_event: threading.Event,
+        timeout_s: float,
+    ) -> approval.ApprovalResult:
+        if not self._client_form_available():
+            return approval.ApprovalResult(False, "elicitation_unavailable")
+        runner = self.elicitation_runner
+        if runner is None:
+            return approval.ApprovalResult(False, "elicitation_failed")
+        if cancel_event.is_set():
+            return approval.ApprovalResult(False, "elicitation_cancelled")
+        if timeout_s <= 0:
+            return approval.ApprovalResult(False, "elicitation_timeout")
+        run.approval_client_context = context
+        try:
+            try:
+                elicited = runner(
+                    spec, cancel_event, timeout_s, run=run
+                )
+            except TypeError as exc:
+                if "unexpected keyword argument 'run'" in str(exc):
+                    elicited = runner(spec, cancel_event, timeout_s)
+                else:
+                    raise
+        except Exception:
+            return approval.ApprovalResult(False, "elicitation_failed")
+        finally:
+            run.approval_client_context = None
+        if isinstance(elicited, approval.ApprovalResult):
+            result = elicited
+        else:
+            result = approval.ApprovalResult(False, "elicitation_failed")
+        if result.allowed:
+            if cancel_event.is_set():
+                return approval.ApprovalResult(False, "elicitation_cancelled")
+            if not isinstance(context, dict) or context.get("active") is not True:
+                return approval.ApprovalResult(False, "elicitation_expired")
+        return result
+
     def _on_request(self, acp: AcpProcess, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method != "session/request_permission":
             raise AcpError("acp_unsupported_request", "unsupported ACP client request")
@@ -1872,6 +2244,7 @@ class BatonManager:
         tid = tid_raw if isinstance(tid_raw, str) and tid_raw else None
         request_tool = hybrid.request_tool_name(params.get("_meta"), tool_call)
         request_raw_input = tool_call.get("rawInput") if isinstance(tool_call, dict) else None
+        channel = self.config.approval_channel
 
         with self.lock:
             session = self._acp_sessions.get(acp)
@@ -1917,34 +2290,61 @@ class BatonManager:
                 return self._reject_permission_locked(
                     run, session, merged, request_id_raw, info, reason="ambiguous_options"
                 )
-            details, detail_error = self._approval_details(session, merged)
-            if details is None:
+            data, detail_error = self._approval_data(session, merged)
+            if data is None:
                 return self._reject_permission_locked(
                     run, session, merged, request_id_raw, info, reason=detail_error or "details_missing"
                 )
             if mode == "hybrid":
-                auto_ok, auto_reason = hybrid.evaluate_hybrid_auto(
-                    request_tool,
-                    request_raw_input if isinstance(request_raw_input, dict) else None,
-                    session.cwd,
+                preauth_active = (
+                    self.config.preauth == "project"
+                    and channel in ("client", "silent")
                 )
+                if preauth_active:
+                    consistent, consistency_reason = hybrid.check_request_consistency(
+                        request_tool, request_raw_input, stored
+                    )
+                    if not consistent:
+                        auto_ok, auto_reason = False, consistency_reason
+                    else:
+                        auto_ok, auto_reason = hybrid.evaluate_project_preauth(
+                            request_tool, request_raw_input, session.cwd
+                        )
+                    auto_prefix = "preauth_project"
+                else:
+                    auto_ok, auto_reason = hybrid.evaluate_hybrid_auto(
+                        request_tool,
+                        request_raw_input if isinstance(request_raw_input, dict) else None,
+                        session.cwd,
+                    )
+                    auto_prefix = "hybrid_auto"
                 if auto_ok:
                     record = ApprovalRecord(
                         request_id=request_id_raw,
                         session_id=session.session_id,
-                        tool_call_id=details["tool_call_id"],
-                        title=details["operation"],
-                        kind=details.get("kind"),
-                        name=details.get("name"),
+                        tool_call_id=data["tool_call_id"],
+                        title=data["operation"],
+                        kind=data.get("kind"),
+                        name=data.get("name"),
                         options=info["summary"],
                         decision="auto_allow_once",
                         option_id=allow_id,
-                        reason=f"hybrid_auto:{auto_reason}",
-                        target=details["target"],
+                        reason=f"{auto_prefix}:{auto_reason}",
+                        target=data["target"],
                     )
                     run.approvals.append(record)
                     run.active_key = None
                     return {"outcome": {"outcome": "selected", "optionId": allow_id}}
+            if channel == "silent":
+                reason = auto_reason if mode == "hybrid" else "manual_required"
+                return self._reject_permission_locked(
+                    run, session, merged, request_id_raw, info, reason=f"silent_reject:{reason}"
+                )
+            details, detail_error = self._approval_display(data)
+            if details is None:
+                return self._reject_permission_locked(
+                    run, session, merged, request_id_raw, info, reason=detail_error or "details_too_long"
+                )
             spec = approval.build_dialog_spec(
                 cwd=details["cwd"],
                 operation=details["operation"],
@@ -1973,56 +2373,98 @@ class BatonManager:
 
         # Waiting for the human must not hold the manager lock.
         used_elicitation = False
+        used_context: Any = None
         result: approval.ApprovalResult | None = None
-        if self.config.approval_mode == "hybrid" and self.elicitation_runner is not None:
-            try:
-                try:
-                    elicited = self.elicitation_runner(
-                        spec,
-                        pending.cancel_event,
-                        self.config.approval_timeout_s,
-                        run=run,
+        if channel == "client":
+            # Client-only channel: never fall back to a system dialog.  Wait
+            # boundedly for this run's active cb_dispatch/cb_wait tools/call,
+            # then require an explicit MCP form elicitation response.
+            used_elicitation = True
+            if not self._client_form_available():
+                result = approval.ApprovalResult(False, "elicitation_unavailable")
+            else:
+                ctx, wait_reason = self._wait_for_client_context(
+                    run,
+                    pending.cancel_event,
+                    pending.deadline,
+                    pending=pending,
+                )
+                if ctx is None:
+                    result = approval.ApprovalResult(
+                        False, wait_reason or "elicitation_timeout"
                     )
-                except TypeError as exc:
-                    if "unexpected keyword argument 'run'" in str(exc):
+                else:
+                    used_context = ctx
+                    remaining = max(0.0, pending.deadline - time.monotonic())
+                    if remaining <= 0:
+                        result = approval.ApprovalResult(False, "elicitation_timeout")
+                    else:
+                        result = self._invoke_client_elicitation(
+                            run,
+                            ctx,
+                            spec,
+                            pending.cancel_event,
+                            remaining,
+                        )
+        else:
+            if self.config.approval_mode == "hybrid" and self.elicitation_runner is not None:
+                try:
+                    try:
                         elicited = self.elicitation_runner(
                             spec,
                             pending.cancel_event,
                             self.config.approval_timeout_s,
+                            run=run,
                         )
-                    else:
-                        raise
-            except Exception:
-                used_elicitation = True
-                result = approval.ApprovalResult(False, "elicitation_failed")
-            else:
-                if elicited is not None:
+                    except TypeError as exc:
+                        if "unexpected keyword argument 'run'" in str(exc):
+                            elicited = self.elicitation_runner(
+                                spec,
+                                pending.cancel_event,
+                                self.config.approval_timeout_s,
+                            )
+                        else:
+                            raise
+                except Exception:
                     used_elicitation = True
-                    if isinstance(elicited, approval.ApprovalResult):
-                        result = elicited
-                    else:
-                        result = approval.ApprovalResult(False, "elicitation_failed")
-        if not used_elicitation:
-            try:
-                result = self.dialog_runner(
-                    spec, pending.cancel_event, self.config.approval_timeout_s
-                )
-            except Exception:
-                result = approval.ApprovalResult(False, "dialog_failed")
-            if not isinstance(result, approval.ApprovalResult):
-                result = approval.ApprovalResult(False, "dialog_failed")
+                    result = approval.ApprovalResult(False, "elicitation_failed")
+                else:
+                    if elicited is not None:
+                        used_elicitation = True
+                        if isinstance(elicited, approval.ApprovalResult):
+                            result = elicited
+                        else:
+                            result = approval.ApprovalResult(False, "elicitation_failed")
+            if not used_elicitation:
+                try:
+                    result = self.dialog_runner(
+                        spec, pending.cancel_event, self.config.approval_timeout_s
+                    )
+                except Exception:
+                    result = approval.ApprovalResult(False, "dialog_failed")
+                if not isinstance(result, approval.ApprovalResult):
+                    result = approval.ApprovalResult(False, "dialog_failed")
         if result is None:
             result = approval.ApprovalResult(False, "dialog_failed")
         if used_elicitation:
-            ctx = getattr(run, "client_context", None)
-            if (
-                not isinstance(ctx, dict)
-                or not ctx.get("active")
-                or ctx.get("tool") != "cb_dispatch"
-            ):
-                # The associated cb_dispatch tools/call ended (for example its
-                # wait_timeout fired) before this form finished -> expired.
-                result = approval.ApprovalResult(False, "elicitation_expired")
+            if channel == "client":
+                if result.allowed and (
+                    used_context is None
+                    or not isinstance(used_context, dict)
+                    or used_context.get("active") is not True
+                    or used_context.get("tool") not in ("cb_dispatch", "cb_wait")
+                ):
+                    result = approval.ApprovalResult(False, "elicitation_expired")
+            else:
+                ctx = getattr(run, "client_context", None)
+                if (
+                    not isinstance(ctx, dict)
+                    or not ctx.get("active")
+                    or ctx.get("tool") != "cb_dispatch"
+                ):
+                    # The associated cb_dispatch tools/call ended (for example its
+                    # wait_timeout fired) before this form finished -> expired.
+                    result = approval.ApprovalResult(False, "elicitation_expired")
 
         with self.lock:
             invalid_reason: str | None = None
@@ -2193,6 +2635,7 @@ class BatonManager:
         model_arg: str | None,
         effort_arg: str | None,
         team_arg: bool | None = None,
+        expected_key: str | None = None,
     ) -> None:
         stored_cwd = self._resolve_cwd(session.cwd)
         if cwd is not None:
@@ -2201,6 +2644,8 @@ class BatonManager:
                 raise BatonError("session_cwd_mismatch", "继续会话时 cwd 必须与原会话一致")
         elif stored_cwd != session.cwd:
             raise BatonError("root_not_allowed", "原会话目录解析后已不在白名单内")
+        if expected_key is not None:
+            self._check_expected_cwd(expected_key, stored_cwd)
         if ws_id is not None:
             owner = self._workspace_owner(Path(stored_cwd))
             if owner is None or owner[0] != ws_id or session.workspace_id != ws_id:
@@ -2246,6 +2691,8 @@ class BatonManager:
             "continued_session": continued,
             "interactive": run.interactive,
         }
+        if run.delivery:
+            out["delivery"] = run.delivery
         if run.checks:
             out["checks_requested"] = list(run.checks)
         if session.team:
@@ -2263,10 +2710,12 @@ class BatonManager:
         client_context: Any = None,
         checks: list[str] | None = None,
         interactive_enabled: bool = False,
+        delivery: str | None = None,
     ) -> dict[str, Any]:
         with self.lock:
             if self._shutting_down:
                 raise BatonError("shutting_down", "服务正在关闭")
+            self._check_duplicate_task_locked(session.cwd, text)
             current = session.active_run
             if current is None or current.state in TERMINAL_STATES:
                 # The running turn ended between the busy check and this lock:
@@ -2280,6 +2729,7 @@ class BatonManager:
                     client_context=client_context,
                     checks=checks,
                     interactive_enabled=interactive_enabled,
+                    delivery=delivery,
                 )
             if len(session.queue) >= MAX_QUEUED_RUNS:
                 raise BatonError(
@@ -2293,6 +2743,7 @@ class BatonManager:
                 text,
                 checks=checks,
                 interactive_enabled=interactive_enabled,
+                delivery=delivery,
             )
             run.client_context = client_context
             session.queue.append(run)
@@ -2422,6 +2873,7 @@ class BatonManager:
         client_context: Any = None,
         checks: list[str] | None = None,
         interactive_enabled: bool = False,
+        delivery: str | None = None,
     ) -> dict[str, Any]:
         with self.lock:
             if self._shutting_down:
@@ -2431,6 +2883,7 @@ class BatonManager:
                 raise BatonError("session_busy", f"会话正在运行 run_id={current.run_id}")
             if session.acp is None or not session.acp.alive:
                 raise BatonError("acp_not_running", "会话的 ACP 子进程未运行")
+            self._check_duplicate_task_locked(session.cwd, task)
             run = Run(
                 self,
                 session,
@@ -2438,6 +2891,7 @@ class BatonManager:
                 task,
                 checks=checks,
                 interactive_enabled=interactive_enabled,
+                delivery=delivery,
             )
             run.client_context = client_context
             session.active_run = run
@@ -2468,9 +2922,11 @@ class BatonManager:
 
     def _run_prompt(self, run: Run, task: str, continuation: bool = False) -> None:
         acp_prompt = task
+        if run.delivery == efficiency.DELIVERY_IN_PLACE and not continuation:
+            acp_prompt = acp_prompt.rstrip() + "\n" + efficiency.IN_PLACE_INSTRUCTIONS
         if run.interactive:
             acp_prompt = interactive.build_task_prompt(
-                task, max_json_chars=self.config.max_question_chars
+                acp_prompt, max_json_chars=self.config.max_question_chars
             )
         with self.lock:
             if run.state in TERMINAL_STATES:
@@ -2939,17 +3395,18 @@ class BatonManager:
         cwd = session.cwd
         cancel_event = run.cancel_event
         mode = self.config.approval_mode
+        channel = self.config.approval_channel
         results: list[dict[str, Any]] | None = None
         error: tuple[str, str] | None = None
         denied = False
-        if mode not in ("native", "hybrid"):
+        if channel == "silent" or mode not in ("native", "hybrid"):
             denied = True
             results = [
                 {
                     "command": command,
                     "ok": False,
                     "executed": False,
-                    "reason": "approval_mode_reject",
+                    "reason": "silent_reject" if channel == "silent" else "approval_mode_reject",
                 }
                 for command in commands
             ]
@@ -2977,11 +3434,45 @@ class BatonManager:
                         return False
                     try:
                         spec = self._build_check_dialog_spec(str(command), cwd)
-                        outcome = self.dialog_runner(
-                            spec, cancel_event, self.config.approval_timeout_s
-                        )
                     except Exception:
-                        outcome = approval.ApprovalResult(False, "dialog_failed")
+                        aborted[0] = True
+                        if not cancel_event.is_set():
+                            denied = True
+                        return False
+                    if channel == "client":
+                        if not self._client_form_available():
+                            aborted[0] = True
+                            if not cancel_event.is_set():
+                                denied = True
+                            return False
+                        deadline = time.monotonic() + self.config.approval_timeout_s
+                        context, _wait_reason = self._wait_for_client_context(
+                            run,
+                            cancel_event,
+                            deadline,
+                            active_check=lambda: self._run_still_active_for_checks(run),
+                        )
+                        if context is None:
+                            aborted[0] = True
+                            if not cancel_event.is_set():
+                                denied = True
+                            return False
+                        remaining = max(0.0, deadline - time.monotonic())
+                        if remaining <= 0:
+                            aborted[0] = True
+                            if not cancel_event.is_set():
+                                denied = True
+                            return False
+                        outcome = self._invoke_client_elicitation(
+                            run, context, spec, cancel_event, remaining
+                        )
+                    else:
+                        try:
+                            outcome = self.dialog_runner(
+                                spec, cancel_event, self.config.approval_timeout_s
+                            )
+                        except Exception:
+                            outcome = approval.ApprovalResult(False, "dialog_failed")
                     allowed = (
                         isinstance(outcome, approval.ApprovalResult)
                         and outcome.allowed
@@ -3131,6 +3622,15 @@ class BatonManager:
                 run.error_code = error_code
                 run.error_message = one_line(error_message or error_code, 500)
             if was_active:
+                streak, reminder = efficiency.note_approval_outcome(
+                    self._approval_failure_streaks,
+                    session.cwd,
+                    state,
+                    run.error_code,
+                    run=run,
+                )
+                run.approval_failure_streak = streak
+                run.approval_reminder = reminder
                 session.last_state = state
                 self._record_history(session)
                 if session.active_run is run:
@@ -3189,6 +3689,7 @@ class BatonManager:
         checks: list[str] | None = None,
         interactive_enabled: bool = False,
         client_context: Any = None,
+        delivery: str | None = None,
     ) -> dict[str, Any]:
         with self.lock:
             if self._shutting_down:
@@ -3228,6 +3729,7 @@ class BatonManager:
                 raise BatonError(
                     "interrupt_unavailable", "原会话 ACP 子进程未运行，无法请求 interrupt"
                 )
+            self._check_duplicate_task_locked(session.cwd, text)
             new_run = Run(
                 self,
                 session,
@@ -3236,6 +3738,7 @@ class BatonManager:
                 checks=checks,
                 interactive_enabled=interactive_enabled,
                 mode="interrupt",
+                delivery=delivery,
             )
             new_run.state = INTERRUPT_PENDING_STATE
             new_run.interrupt_of = current.run_id
@@ -3285,6 +3788,7 @@ class BatonManager:
         client_context: Any = None,
         checks: list[str] | None = None,
         interactive_enabled: bool = False,
+        delivery: str | None = None,
     ) -> dict[str, Any] | None:
         with self.lock:
             candidates = [
@@ -3330,6 +3834,7 @@ class BatonManager:
                     client_context=client_context,
                     checks=checks,
                     interactive_enabled=interactive_enabled,
+                    delivery=delivery,
                 )
             finally:
                 session.setup_lock.release()
@@ -3352,8 +3857,12 @@ class BatonManager:
         checks: Any = None,
         interactive: Any = None,
         client_context: Any = None,
+        delivery: Any = None,
+        expected_cwd: Any = None,
     ) -> dict[str, Any]:
         self._require_ready()
+        normalized_delivery = efficiency.normalize_delivery(delivery)
+        expected_key = efficiency.expected_cwd_key(expected_cwd)
         if message is not None:
             if task is not None and task != message:
                 raise BatonError("conflicting_inputs", "task 与 message 不一致；请只提供一个")
@@ -3389,6 +3898,13 @@ class BatonManager:
                     "workspace_name 与 cwd/workspace_id/session_id 互斥",
                 )
             workspace_name = _validate_workspace_name(workspace_name)
+            if expected_key is not None:
+                # With an explicit expected_cwd, never create a workspace as a
+                # side effect: it must already exist and match exactly.
+                _, existing_path, _ = self._ensure_workspace_by_name(
+                    workspace_name, create=False
+                )
+                self._check_expected_cwd(expected_key, existing_path)
             workspace_id, _, _ = self._ensure_workspace_by_name(workspace_name, create=True)
         if session_id is not None:
             if not isinstance(session_id, str) or not session_id:
@@ -3406,6 +3922,16 @@ class BatonManager:
                     with self.lock:
                         session = self._sessions.get(session_id)
                     if session is None:
+                        if self._history_store is not None and expected_key is not None:
+                            # Validate expected_cwd from persisted metadata before
+                            # restoring/spawning anything for a historical session.
+                            try:
+                                entry = self._history_store.get(session_id)
+                            except HistoryError:
+                                entry = None
+                            if entry is not None:
+                                entry_cwd = self._resolve_cwd(entry["cwd"])
+                                self._check_expected_cwd(expected_key, entry_cwd)
                         session = self._restore_history_session(
                             session_id,
                             cwd_arg=cwd,
@@ -3432,6 +3958,7 @@ class BatonManager:
                             model_arg=model_arg,
                             effort_arg=effort_arg,
                             team_arg=team,
+                            expected_key=expected_key,
                         )
                         return self._enqueue_run(
                             session,
@@ -3439,6 +3966,7 @@ class BatonManager:
                             client_context=client_context,
                             checks=checks_list,
                             interactive_enabled=interactive_enabled,
+                            delivery=normalized_delivery,
                         )
                     if normalized_mode == "interrupt":
                         raise BatonError(
@@ -3453,6 +3981,7 @@ class BatonManager:
                     model_arg=model_arg,
                     effort_arg=effort_arg,
                     team_arg=team,
+                    expected_key=expected_key,
                 )
                 with self.lock:
                     current = session.active_run
@@ -3465,6 +3994,7 @@ class BatonManager:
                             client_context=client_context,
                             checks=checks_list,
                             interactive_enabled=interactive_enabled,
+                            delivery=normalized_delivery,
                         )
                     if normalized_mode == "interrupt":
                         return self._request_interrupt(
@@ -3473,6 +4003,7 @@ class BatonManager:
                             checks=checks_list,
                             interactive_enabled=interactive_enabled,
                             client_context=client_context,
+                            delivery=normalized_delivery,
                         )
                     raise BatonError("session_busy", f"会话正在运行 run_id={current.run_id}")
                 if normalized_mode == "interrupt":
@@ -3480,6 +4011,7 @@ class BatonManager:
                         "interrupt_unavailable",
                         "会话当前不忙；mode=interrupt 只允许用于正在执行回合的忙会话",
                     )
+                self._check_duplicate_for_project(session.cwd, text)
                 need_resume = session.acp is None or not session.acp.alive
                 if need_resume:
                     self._resume_session(session)
@@ -3490,6 +4022,7 @@ class BatonManager:
                     client_context=client_context,
                     checks=checks_list,
                     interactive_enabled=interactive_enabled,
+                    delivery=normalized_delivery,
                 )
             finally:
                 session.setup_lock.release()
@@ -3499,6 +4032,8 @@ class BatonManager:
             owner = self._workspace_owner(Path(target))
             if owner is None or owner[0] != ws_id:
                 raise BatonError("workspace_cwd_mismatch", "cwd 不在指定 workspace_id 对应的根目录内")
+            self._check_expected_cwd(expected_key, target)
+            self._check_duplicate_for_project(target, text)
             if new_session is not True:
                 reused = self._try_reuse_idle_session(
                     ws_id,
@@ -3510,6 +4045,7 @@ class BatonManager:
                     client_context=client_context,
                     checks=checks_list,
                     interactive_enabled=interactive_enabled,
+                    delivery=normalized_delivery,
                 )
                 if reused is not None:
                     return reused
@@ -3524,6 +4060,7 @@ class BatonManager:
                     client_context=client_context,
                     checks=checks_list,
                     interactive_enabled=interactive_enabled,
+                    delivery=normalized_delivery,
                 )
             finally:
                 session.setup_lock.release()
@@ -3533,6 +4070,8 @@ class BatonManager:
                 "未指定 workspace_id 时没有复用目标，默认就是新建独立会话",
             )
         resolved = self._resolve_cwd(cwd)
+        self._check_expected_cwd(expected_key, resolved)
+        self._check_duplicate_for_project(resolved, text)
         session = self._create_new_session(
             resolved, model=desired_model, effort=desired_effort, team=team_new
         )
@@ -3544,6 +4083,7 @@ class BatonManager:
                 client_context=client_context,
                 checks=checks_list,
                 interactive_enabled=interactive_enabled,
+                delivery=normalized_delivery,
             )
         finally:
             session.setup_lock.release()
@@ -3601,30 +4141,51 @@ class BatonManager:
         run_ids: Any = None,
         session_id: Any = None,
         timeout_s: Any = None,
+        client_context: Any = None,
     ) -> dict[str, Any]:
         ids = self._resolve_targets(run_id, run_ids, session_id)
+        registered = False
+        if isinstance(client_context, dict):
+            with self.lock:
+                client_context["run_ids"] = tuple(ids)
+                for rid in ids:
+                    run = self._runs.get(rid)
+                    if run is not None and client_context not in run.wait_contexts:
+                        run.wait_contexts.append(client_context)
+                self.cond.notify_all()
+            registered = True
         timeout = self._clamp_timeout(timeout_s)
         deadline = time.monotonic() + timeout
-        with self.cond:
-            while True:
-                ended = [
-                    self._compact_run_locked(self._runs[r], self.config.max_final_chars)
-                    for r in ids
-                    if self._runs[r].state in TERMINAL_STATES
-                    or self._runs[r].state == "needs_input"
-                ]
-                if ended:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self.cond.wait(min(remaining, 1.0))
-            still = []
-            for r in ids:
-                run = self._runs[r]
-                if run.state not in TERMINAL_STATES:
-                    still.append({"run_id": run.run_id, "session_id": run.session.session_id, "state": run.state})
-            return {"timed_out": not ended, "ended": ended, "still_running": still}
+        try:
+            with self.cond:
+                while True:
+                    ended = [
+                        self._compact_run_locked(self._runs[r], self.config.max_final_chars)
+                        for r in ids
+                        if self._runs[r].state in TERMINAL_STATES
+                        or self._runs[r].state == "needs_input"
+                    ]
+                    if ended:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.cond.wait(min(remaining, 1.0))
+                still = []
+                for r in ids:
+                    run = self._runs[r]
+                    if run.state not in TERMINAL_STATES:
+                        still.append({"run_id": run.run_id, "session_id": run.session.session_id, "state": run.state})
+                return {"timed_out": not ended, "ended": ended, "still_running": still}
+        finally:
+            if registered:
+                with self.lock:
+                    client_context["active"] = False
+                    for rid in ids:
+                        run = self._runs.get(rid)
+                        if run is not None and client_context in run.wait_contexts:
+                            run.wait_contexts.remove(client_context)
+                    self.cond.notify_all()
 
     def dispatch(
         self,
@@ -3644,6 +4205,8 @@ class BatonManager:
         checks: Any = None,
         interactive: Any = None,
         client_context: Any = None,
+        delivery: Any = None,
+        expected_cwd: Any = None,
     ) -> dict[str, Any]:
         sent = self.send(
             task,
@@ -3661,6 +4224,8 @@ class BatonManager:
             checks=checks,
             interactive=interactive,
             client_context=client_context,
+            delivery=delivery,
+            expected_cwd=expected_cwd,
         )
         try:
             continued = bool(sent.get("continued_session"))
@@ -3937,6 +4502,8 @@ class BatonManager:
             "interactive": run.interactive,
             "elapsed_ms": max(0, int((end - start) * 1000)),
         }
+        if run.delivery:
+            out["delivery"] = run.delivery
         if run.session.team:
             out["team_note"] = (
                 "仅请求新 ACP 会话使用官方 --swarm --subagent-permission-mode default；"
@@ -3990,9 +4557,136 @@ class BatonManager:
             )
         elif run.checks:
             out["checks_requested"] = list(run.checks)
+        if run.approval_reminder:
+            out["approval_reminder"] = run.approval_reminder
+            out["approval_failure_streak"] = run.approval_failure_streak
+        evidence = efficiency.change_evidence(run)
+        if evidence:
+            out["change_evidence"] = evidence
         if run.error_code is not None:
             out["error"] = {"code": run.error_code, "message": run.error_message or run.error_code}
         return out
+
+    # ---------------- in-memory efficiency statistics ----------------
+    def _select_usage_records_locked(
+        self,
+        run_id: Any = None,
+        session_id: Any = None,
+        workspace_id: Any = None,
+    ) -> tuple[dict[str, str], list[dict[str, Any]]]:
+        filters = efficiency.validate_usage_filter(run_id, session_id, workspace_id)
+        now = time.monotonic()
+        records: list[dict[str, Any]] = []
+        for run in self._runs.values():
+            if "run_id" in filters and run.run_id != filters["run_id"]:
+                continue
+            if "session_id" in filters and run.session.session_id != filters["session_id"]:
+                continue
+            if "workspace_id" in filters and run.session.workspace_id != filters["workspace_id"]:
+                continue
+            records.append(efficiency.run_record(run, now=now))
+        return filters, records
+
+    def _usage_payload(
+        self,
+        run_id: Any = None,
+        session_id: Any = None,
+        workspace_id: Any = None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            filters, records = self._select_usage_records_locked(
+                run_id, session_id, workspace_id
+            )
+            summary = efficiency.aggregate_records(records)
+            retained = len(self._runs)
+        out: dict[str, Any] = {
+            "memory_only": True,
+            "filters": filters,
+            "retained_runs": retained,
+            "max_runs": MAX_RUNS,
+            "note": efficiency.USAGE_NOTE,
+        }
+        out.update(summary)
+        return out
+
+    def usage(
+        self,
+        run_id: Any = None,
+        session_id: Any = None,
+        workspace_id: Any = None,
+    ) -> dict[str, Any]:
+        return self._usage_payload(run_id, session_id, workspace_id)
+
+    def usage_report(self) -> dict[str, Any]:
+        with self.lock:
+            _filters, records = self._select_usage_records_locked()
+            totals = efficiency.aggregate_records(records)
+            by_session: dict[str, list[dict[str, Any]]] = {}
+            by_workspace: dict[str, list[dict[str, Any]]] = {}
+            session_meta: dict[str, dict[str, str]] = {}
+            for record in records:
+                sid = str(record["session_id"])
+                wid = str(record["workspace_id"])
+                by_session.setdefault(sid, []).append(record)
+                by_workspace.setdefault(wid, []).append(record)
+                session_meta.setdefault(
+                    sid,
+                    {
+                        "session_id": sid,
+                        "workspace_id": wid,
+                        "cwd": str(record["cwd"]),
+                    },
+                )
+            retained = len(self._runs)
+        session_rows: list[dict[str, Any]] = []
+        for sid in sorted(by_session):
+            row: dict[str, Any] = dict(session_meta[sid])
+            row.update(efficiency.aggregate_records(by_session[sid]))
+            session_rows.append(row)
+        workspace_rows: list[dict[str, Any]] = []
+        for wid in sorted(by_workspace):
+            rows = by_workspace[wid]
+            row = {
+                "workspace_id": wid,
+                "cwds": sorted({str(item["cwd"]) for item in rows}),
+            }
+            row.update(efficiency.aggregate_records(rows))
+            workspace_rows.append(row)
+        return {
+            "memory_only": True,
+            "filters": {},
+            "retained_runs": retained,
+            "max_runs": MAX_RUNS,
+            "note": efficiency.USAGE_NOTE,
+            "totals": totals,
+            "by_session": session_rows,
+            "by_workspace": workspace_rows,
+        }
+
+    def task_summary(
+        self,
+        run_id: Any = None,
+        session_id: Any = None,
+        workspace_id: Any = None,
+        limit: Any = None,
+    ) -> dict[str, Any]:
+        lim = efficiency.validate_summary_limit(limit)
+        with self.lock:
+            filters, records = self._select_usage_records_locked(
+                run_id, session_id, workspace_id
+            )
+            total_matched = len(records)
+            selected = list(reversed(records))[:lim]
+            retained = len(self._runs)
+        return {
+            "memory_only": True,
+            "filters": filters,
+            "retained_runs": retained,
+            "max_runs": MAX_RUNS,
+            "total_matched": total_matched,
+            "returned": len(selected),
+            "tasks": selected,
+        }
 
     # ---------------- memory readback / queued updates / display titles ----------------
     def update_queued(
@@ -4463,15 +5157,24 @@ class BatonManager:
         config_ok = not self.config.errors and (self.config.roots_error is None or home_ok)
         backend = self.config.backend
         approval_mode = self.config.approval_mode
+        approval_channel = self.config.approval_channel
         client_caps = self._client_capabilities_snapshot()
         is_hybrid = approval_mode == "hybrid"
-        manual_channel = (
-            "reject"
-            if approval_mode == "reject"
-            else "native"
-            if approval_mode == "native"
-            else "elicitation_for_active_cb_dispatch_else_native"
+        is_client_channel = approval_channel == "client"
+        preauth_setting = self.config.preauth
+        silent = approval_channel == "silent"
+        manual = approval_mode in ("native", "hybrid") and not silent
+        preauth_enabled = bool(
+            preauth_setting == "project" and is_hybrid and (is_client_channel or silent)
         )
+        if silent or approval_mode == "reject":
+            manual_channel = "reject"
+        elif is_client_channel:
+            manual_channel = "elicitation_for_active_cb_dispatch_or_cb_wait"
+        elif approval_mode == "native":
+            manual_channel = "native"
+        else:
+            manual_channel = "elicitation_for_active_cb_dispatch_else_native"
         result: dict[str, Any] = {
             "ok": False,
             "ready_for_send": False,
@@ -4523,18 +5226,72 @@ class BatonManager:
             },
             "approval": {
                 "mode": approval_mode,
+                "channel": approval_channel,
+                "client_only": is_client_channel,
+                "native_dialog_allowed": bool(
+                    manual and not is_client_channel
+                ),
+                "client_form_required": bool(
+                    manual and is_client_channel
+                ),
                 "auto_approve": False,
                 "auto_approve_safe_documents": is_hybrid,
-                "forwarding": approval_mode in ("native", "hybrid"),
+                "forwarding": manual,
                 "persistent": False,
                 "default": "reject",
                 "manual_channel": manual_channel,
+                "preauth": {
+                    "setting": preauth_setting,
+                    "enabled": preauth_enabled,
+                    "default": "off",
+                    "opt_in": "CB_BATON_PREAUTH=project",
+                    "requires": "hybrid+silent" if silent else "hybrid+client",
+                    "strict_request_match": preauth_enabled,
+                    "auto_allow_source_read": preauth_enabled,
+                    "auto_allow_new_small_source_write": preauth_enabled,
+                    "auto_allow_unique_source_edit": preauth_enabled,
+                    "auto_allow_readonly_ls_find_head": preauth_enabled,
+                    "auto_allow_git_status_diff": False,
+                    "git_status_diff": "reject" if silent else "manual_only",
+                    "allowed_read_extensions": (
+                        sorted(hybrid.ALLOWED_READ_EXTENSIONS)
+                        if preauth_enabled
+                        else []
+                    ),
+                    "allowed_write_extensions": (
+                        sorted(hybrid.ALLOWED_WRITE_EXTENSIONS)
+                        if preauth_enabled
+                        else []
+                    ),
+                    "allowed_edit_extensions": (
+                        sorted(hybrid.ALLOWED_EDIT_EXTENSIONS)
+                        if preauth_enabled
+                        else []
+                    ),
+                    "max_read_bytes": hybrid.MAX_AUTO_READ_BYTES,
+                    "max_write_bytes": hybrid.MAX_AUTO_WRITE_BYTES,
+                    "max_edit_file_bytes": hybrid.MAX_AUTO_EDIT_FILE_BYTES,
+                    "max_edit_string_bytes": hybrid.MAX_AUTO_EDIT_NEW_BYTES,
+                    "max_bash_description_chars": hybrid.MAX_AUTO_BASH_DESCRIPTION_CHARS,
+                    "readonly_commands": (
+                        ["ls", "find", "head"] if preauth_enabled else []
+                    ),
+                },
                 "policy": {
                     "hybrid": is_hybrid,
                     "auto_allow_safe_read_documents": is_hybrid,
                     "auto_allow_new_small_write_documents": is_hybrid,
                     "allowed_document_extensions": [".txt", ".md", ".rst"] if is_hybrid else [],
-                    "manual_review_required": approval_mode in ("native", "hybrid"),
+                    "project_preauth": preauth_enabled,
+                    "auto_allow_source_read": preauth_enabled,
+                    "auto_allow_new_small_source_write": preauth_enabled,
+                    "auto_allow_unique_source_edit": preauth_enabled,
+                    "auto_allow_readonly_ls_find_head": preauth_enabled,
+                    "allowed_source_extensions": (
+                        sorted(hybrid.SOURCE_EXTENSIONS) if preauth_enabled else []
+                    ),
+                    "git_auto_allow": False,
+                    "manual_review_required": manual,
                 },
                 "client_capabilities": {
                     "initialized": client_caps["initialized"],

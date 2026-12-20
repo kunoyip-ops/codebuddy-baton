@@ -1,5 +1,7 @@
 # CodeBuddy Baton
 
+For unattended use, install or update with `--approval hybrid --approval-channel silent --preauth project` and restart MCP. Only operations matching project rules are auto-approved. All other permission requests and manual checks are declined without prompts.
+
 [简体中文](README.md) · **English**
 
 Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact result in the same conversation. Baton bridges MCP and ACP over stdio. It needs no desktop automation or persistent login terminal.
@@ -101,7 +103,24 @@ Use `message` and `reasoning_effort` as aliases for `task` and `effort`. With an
 
 Use `cb_read_session` for recent in-memory messages and `cb_list_sessions` with `query` to search. Through `cb_call`, list runs, inspect activity, edit or remove queued messages, and change display titles for the current process. See [the comparison in Chinese](docs/parity.md).
 
-Optional `hybrid` approval allows eligible document reads and small new document writes. Other permission requests need human review. See [approval details](docs/approval.md).
+Optional `hybrid` approval allows eligible document reads and small new document writes. Other permission requests need human review. An explicit opt-in `CB_BATON_PREAUTH=project` (default off; `hybrid` + `client` only) adds project pre-authorization for source reads/small new writes/unique precise edits and a tiny read-only `ls`/`find`/`head` grammar; `git` stays manual. See [approval details](docs/approval.md).
+
+## In-place dispatch and efficiency stats
+
+To make CodeBuddy edit and test directly in the current project directory, explicitly pass `delivery:"in_place"`. `expected_cwd` is only an exact normalized-path assertion: it never widens scope or creates directories, and mismatches are rejected before dispatch:
+
+```json
+{"task":"Fix the parser bug and run the relevant tests","cwd":"/abs/project","delivery":"in_place","expected_cwd":"/abs/project"}
+```
+
+`in_place` appends a delivery contract: modify and test only in the current cwd, reply only with changes/evidence/blockers; stop on rejection or blockage without retrying or bypassing approval, and do not return full source. Omit it for the unchanged default behavior. With `cb_send`, use the returned `run_id` with `cb_wait`.
+
+Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report`, and `cb_task_summary` (read-only, in-process memory only, nothing persisted). Definitions:
+
+- Dispatches cover runs retained in memory; result chars counts final text characters (not tokens); durations are bucketed by `completed`/`cancelled`/`timed_out`/`failed`.
+- Tool categories use tool `kind`/`name`; approvals keep only `reason`/`decision`, never targets or parameters.
+- Each run keeps only its latest CLI usage snapshot (`used`/`size` and `cost` amount/currency); context snapshots are never accumulated across runs, and no savings ratio is computed or claimed; costs are bucketed by currency.
+- Prompts, result bodies, raw tool payloads, and credentials are never stored in stats. See [docs/efficiency.md](docs/efficiency.md) for details.
 
 ## Beta 2 controls
 

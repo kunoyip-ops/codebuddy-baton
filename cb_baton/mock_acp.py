@@ -480,6 +480,20 @@ def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt
             return
 
         if "[permission" in prompt_text:
+            permission_delay_match = re.search(
+                r"\[permission-delay(?::([0-9]+(?:\.[0-9]+)?))?\]", prompt_text
+            )
+            if permission_delay_match:
+                delay = (
+                    float(permission_delay_match.group(1))
+                    if permission_delay_match.group(1)
+                    else 0.2
+                )
+                if cancel_event.wait(delay):
+                    finish_prompt(
+                        request_id, session_id, session, cancel_event, "cancelled"
+                    )
+                    return
             include_reject = "[permission-no-reject]" not in prompt_text
             options = [
                 {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
@@ -530,6 +544,44 @@ def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt
                     request_meta = {"codebuddy.ai/toolName": tool_name}
                 else:
                     request_tool_call["_meta"] = {"codebuddy.ai/toolName": tool_name}
+                other_tool = os.environ.get("CB_MOCK_PERMISSION_CONFLICT_TOOL")
+                if other_tool:
+                    if isinstance(request_meta, dict):
+                        request_tool_call["_meta"] = {
+                            "codebuddy.ai/toolName": other_tool
+                        }
+                    else:
+                        request_meta = {"codebuddy.ai/toolName": other_tool}
+                stored_raw = os.environ.get("CB_MOCK_PERMISSION_STORED_RAW_INPUT")
+                stored_tool = os.environ.get("CB_MOCK_PERMISSION_STORED_TOOL")
+                if stored_raw is not None or stored_tool:
+                    stored_update: dict[str, Any] = {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_custom",
+                        "title": "Stored custom operation",
+                        "status": "pending",
+                    }
+                    if stored_raw is not None:
+                        try:
+                            stored_raw_value = json.loads(stored_raw)
+                        except ValueError:
+                            stored_raw_value = {}
+                        stored_update["rawInput"] = _replace_cwd(
+                            stored_raw_value, session.get("cwd") or os.getcwd()
+                        )
+                    if stored_tool:
+                        stored_update["_meta"] = {
+                            "codebuddy.ai/toolName": stored_tool
+                        }
+                    tool_update = stored_update
+                if os.environ.get("CB_MOCK_PERMISSION_AMBIGUOUS") == "1":
+                    options = [
+                        {"optionId": "allow-once-1", "name": "Allow once (a)", "kind": "allow_once"},
+                        {"optionId": "allow-once-2", "name": "Allow once (b)", "kind": "allow_once"},
+                        {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                    ]
+                if os.environ.get("CB_MOCK_PERMISSION_WRONG_SESSION") == "1":
+                    request_session_id = "wrong-session-id"
             elif "[permission-write]" in prompt_text:
                 # Mirrors a real CodeBuddy request: no title/kind, tool name in _meta.
                 tool_update = None
@@ -603,6 +655,14 @@ def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt
                 )
                 emit_text(session_id, "mock permission cancelled")
             stop = "cancelled" if cancel_event.is_set() else "end_turn"
+            if (
+                stop == "end_turn"
+                and "[permission-stop-cancelled]" in prompt_text
+                and decision in ("reject_once", "reject_always")
+            ):
+                # Simulates a real CLI that reports stopReason=cancelled while
+                # the approval record still carries an explicit reject decision.
+                stop = "cancelled"
             finish_prompt(request_id, session_id, session, cancel_event, stop)
             return
 
@@ -620,6 +680,84 @@ def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt
             finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
             return
 
+        if "[usage-eur]" in prompt_text or "[usage]" in prompt_text:
+            if "[usage-eur]" in prompt_text:
+                emit_update(
+                    session_id,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 300,
+                        "size": 3000,
+                        "cost": {"amount": 0.004, "currency": "EUR"},
+                    },
+                )
+                emit_text(session_id, "usage-eur-done")
+            else:
+                emit_update(
+                    session_id,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 100,
+                        "size": 1000,
+                        "cost": {"amount": 0.001, "currency": "USD"},
+                    },
+                )
+                emit_update(
+                    session_id,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 250,
+                        "size": 2000,
+                        "cost": {"amount": 0.0025, "currency": "USD"},
+                    },
+                )
+                emit_text(session_id, "usage-done")
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[stream-long]" in prompt_text:
+            emit_text(session_id, "STREAM_HEAD " + "P" * 2000 + " STREAM_TAIL")
+            if cancel_event.wait(1.0):
+                finish_prompt(request_id, session_id, session, cancel_event, "cancelled")
+                return
+            emit_text(session_id, " stream-finished")
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[long-output]" in prompt_text or "[long-output:plain]" in prompt_text:
+            if "[long-output:plain]" in prompt_text:
+                emit_text(session_id, "HEAD " + "X" * 5000 + " TAIL")
+            else:
+                code_lines = "\n".join(
+                    f"print('SECRET_CODE_LINE_{index:02d}')" for index in range(12)
+                )
+                emit_text(
+                    session_id,
+                    "开始\n```python\n" + code_lines + "\n```\n结束-证据OK",
+                )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[tool-write]" in prompt_text:
+            emit_update(
+                session_id,
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_write_done",
+                    "title": "Mock edit",
+                    "kind": "edit",
+                    "name": "mock_edit",
+                    "status": "pending",
+                },
+            )
+            emit_update(
+                session_id,
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_write_done",
+                    "status": "completed",
+                },
+            )
+            emit_text(session_id, "edit-done")
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
         if "[tool]" in prompt_text:
             emit_update(
                 session_id,

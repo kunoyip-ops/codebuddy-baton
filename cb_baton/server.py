@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from . import __version__
+from . import efficiency
 from .approval import ApprovalResult
 from .config import Config, load_config
 from .errors import BatonError
@@ -36,7 +37,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_list_models",
-        "description": "从 CLI --help 发现可用模型和 effort 档位（不登录、不调用模型）。",
+        "description": "从 CLI --help 发现模型和 effort（不登录、不调用模型）。",
         "inputSchema": {
             "type": "object",
             "properties": {"refresh": {"type": "boolean", "default": False}},
@@ -45,12 +46,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_list_workspaces",
-        "description": "列出配置 roots 与 workspace home 管理的稳定 workspace_id、名称和路径。",
+        "description": "列出配置 roots 与 workspace home 管理的 workspace_id、名称与路径。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "cb_create_workspace",
-        "description": "在 CB_BATON_WORKSPACE_HOME 下幂等创建/注册直接普通非隐藏子工作区；返回 created/workspace_id/path。",
+        "description": "在 CB_BATON_WORKSPACE_HOME 下幂等创建普通非隐藏子工作区。",
         "inputSchema": {
             "type": "object",
             "properties": {"name": {"type": "string"}},
@@ -60,7 +61,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_list_sessions",
-        "description": "按最近使用倒序列出本进程会话元数据；include_history=true 附带最小历史元数据；可按 workspace_id/cwd/limit/query 过滤（query 忽略大小写匹配 title/cwd/session_id）。",
+        "description": "按最近使用倒序列出本进程会话；可按 workspace_id/cwd/limit/query 过滤；include_history 附带最小历史元数据。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -75,7 +76,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_send",
-        "description": "异步派单。task/message、effort/reasoning_effort 等价（冲突拒绝）；忙时 followup 排队，interrupt 仅运行中且无审批/问答/检查/排队时取消确认后续发，steer 不支持；checks 成功后逐条人工确认，team 仅请求新会话 swarm（不保证组队），interactive 启用受限问答。",
+        "description": "异步派单；task/message、effort/reasoning_effort 等价（冲突拒绝）；忙时 followup 排队，interrupt 有条件确认，steer 不支持；checks/team/interactive 见说明；delivery=in_place；expected_cwd 校验。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -93,13 +94,15 @@ TOOLS: list[dict[str, Any]] = [
                 "team": {"type": "boolean"},
                 "checks": {"type": "array", "items": {"type": "string"}},
                 "interactive": {"type": "boolean"},
+                "delivery": {"type": "string", "enum": ["in_place"]},
+                "expected_cwd": {"type": "string"},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "cb_dispatch",
-        "description": "派单并等待；参数同 cb_send，加 wait_timeout_s（needs_input 提前返回）。",
+        "description": "派单并等待；参数同 cb_send，加 wait_timeout_s；结果层限长并抑制完整代码/长流式输出。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -118,6 +121,8 @@ TOOLS: list[dict[str, Any]] = [
                 "team": {"type": "boolean"},
                 "checks": {"type": "array", "items": {"type": "string"}},
                 "interactive": {"type": "boolean"},
+                "delivery": {"type": "string", "enum": ["in_place"]},
+                "expected_cwd": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -162,7 +167,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_read_session",
-        "description": "只读本进程内存中会话的最近消息（用户、最终文本、工具名、时间）；每条至多 2000 字符，last 默认 10、最大 50；不读盘不写盘，重启后为空。",
+        "description": "只读本进程内存中会话最近消息（每条至多 2000 字符；last 默认 10、最大 50；重启后为空）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -175,7 +180,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_call",
-        "description": "白名单代理：cb_list_runs、cb_session_activity、cb_update_queued、cb_rename_session、cb_rename_workspace、cb_answer；未知返回目录。",
+        "description": "白名单代理 cb_list_runs 等隐藏工具（含 cb_usage/cb_usage_report/cb_task_summary）；未知返回完整目录。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -265,6 +270,38 @@ HIDDEN_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "cb_usage",
+        "description": "只读内存效率统计（可按 run_id/session_id/workspace_id 过滤）：派单、结果字符数、各终态耗时、工具分类、审批原因、CLI usage 最新快照与费用币种；不累计上下文快照、不记录正文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "workspace_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_usage_report",
+        "description": "只读内存效率报告：总计并按 session/workspace 分组（口径同 cb_usage，不记录凭证正文）。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "cb_task_summary",
+        "description": "只读内存任务摘要：状态、耗时、结果字符数、工具分类、审批原因、usage 快照、无变更证据；不含正文/源码/凭证。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "workspace_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_NAMES = {tool["name"] for tool in TOOLS} | {tool["name"] for tool in HIDDEN_TOOLS}
@@ -287,7 +324,7 @@ class McpServer:
     def __init__(self, config: Config | None = None):
         self.config = load_config() if config is None else config
         self.manager = BatonManager(self.config)
-        self.manager.elicitation_runner = self._elicit_for_active_dispatch
+        self.manager.elicitation_runner = self._elicit_approval
         self._write_lock = threading.Lock()
         self._out = sys.stdout.buffer
         self._closed = False
@@ -332,7 +369,8 @@ class McpServer:
 
     @staticmethod
     def _tool_payload(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
-        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        safe_payload = efficiency.sanitize_mcp_payload(payload)
+        text = json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"))
         return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
     @staticmethod
@@ -373,7 +411,7 @@ class McpServer:
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "codebuddy-baton", "version": __version__},
-            "instructions": "cb_list_models 查看模型/effort；cb_send/cb_dispatch 兼容 task/message 与 effort/reasoning_effort（冲突拒绝，默认 deepseek-v4.1-flash）；显式 session_id 忙碌时 mode=followup 有界排队，mode=interrupt 仅在运行中且无待审批/待回答/检查/排队时请求取消，收到原 prompt stopReason=cancelled 且子进程仍存活才同会话续发（不回滚已发生操作），mode=steer 不支持并提示替代方式；checks 仅任务成功后逐条原生人工确认执行（reject 模式不执行）；team 只请求新 ACP 会话开启官方 --swarm --subagent-permission-mode default，不保证实际组队且会话内禁止混用；interactive=true 才启用限定 baton-question JSON 问答，cb_answer 只提交当前问题选项或文字并在同会话继续，不能代审批。cb_list_workspaces/cb_list_sessions（支持 query）查看工作区与空闲会话；cb_read_session 只读本进程内存；cb_call 白名单代理 cb_list_runs/cb_session_activity/cb_update_queued/cb_rename_session/cb_rename_workspace/cb_answer。cb_dispatch 一次派单取精简结果（needs_input 提前返回），长任务用 cb_send 后 cb_wait；workspace_id 只复用同 cwd 且 model/effort/team 一致的空闲会话。默认拒绝审批；native 仅明确点击“仅允许一次”才放行；hybrid 仅自动放行 cwd 内安全的 txt/md/rst 读取与新建小文本写入，其余本人确认。",
+            "instructions": "cb_list_models 查模型/effort；cb_send/cb_dispatch 支持 task/message、effort/reasoning_effort（冲突拒绝，默认 deepseek-v4.1-flash）；忙时 followup 有界排队，interrupt 仅 running 且无审批/问答/检查/排队时确认取消后续发（不回滚），steer 不支持；checks 成功后逐条人工确认（reject 不执行）；team 仅新会话请求 swarm（不保证组队、禁止混用）；interactive=true 启用 baton-question，cb_answer 不能代审批。审批默认 reject；native 仅显式“仅允许一次”；hybrid 仅自动放行 cwd 内安全 txt/md/rst 读取/新建小文本写；CB_BATON_PREAUTH=project（默认 off，仅 hybrid+client）额外放行 cwd 内非敏感源码 Read/新小 Write/唯一精确 Edit/只读 ls/find/head，须与活跃调用严格匹配，git 保持人工。client 渠道人工确认只走活跃 cb_dispatch/cb_wait 的 MCP form elicitation（不弹系统窗、异步有界、失败 fail closed）；checks 同渠道。workspace_id 仅复用同 cwd 且 model/effort/team 一致空闲会话；cb_call 代理 cb_list_runs 等隐藏工具（含 cb_answer、cb_usage、cb_usage_report、cb_task_summary），cb_read_session 等只读内存。cb_dispatch 等待结果（needs_input 提前返回），长任务用 cb_send+cb_wait。效率：delivery=in_place 就地交付（原 cwd 修改/自测、只回变更/证据/阻塞、拒绝即停不重试、不回传源码）；expected_cwd 规范化精确匹配，失败前置拒绝、不扩权/不建目录；同项目同任务活跃/排队防重复；连续审批拒绝（含带 reject 证据的 cancelled）与 completed 无变更证据提醒；MCP 结果层 final_text<=3000、progress_text<=400，抑制长代码/整段源码（truncated/code_suppressed），问答/检查/错误保留；统计仅内存、usage 每 run 仅最新快照，不累计上下文快照、不声称节省比例、不记凭证正文。",
         }
 
     def _resolve_client_response(self, msg: dict[str, Any]) -> None:
@@ -544,6 +582,104 @@ class McpServer:
             return ApprovalResult(True, "user_allowed_once")
         return ApprovalResult(False, "elicitation_rejected")
 
+    def _elicit_approval(
+        self,
+        spec: Any,
+        cancel_event: threading.Event,
+        timeout_s: float,
+        *,
+        run: Any = None,
+    ) -> ApprovalResult | None:
+        if self.config.approval_channel == "client":
+            return self._elicit_for_client_channel(
+                spec, cancel_event, timeout_s, run=run
+            )
+        return self._elicit_for_active_dispatch(
+            spec, cancel_event, timeout_s, run=run
+        )
+
+    def _elicit_for_client_channel(
+        self,
+        spec: Any,
+        cancel_event: threading.Event,
+        timeout_s: float,
+        *,
+        run: Any = None,
+    ) -> ApprovalResult:
+        """Client-only form elicitation bound to the run's active tools/call."""
+        if not self._client_initialized or not self._client_form_elicitation:
+            return ApprovalResult(False, "elicitation_unavailable")
+        if self._closed or self._closing or self._input_closed.is_set():
+            return ApprovalResult(False, "elicitation_failed")
+        ctx = getattr(run, "approval_client_context", None) if run is not None else None
+        if not isinstance(ctx, dict) or ctx.get("active") is not True:
+            return ApprovalResult(False, "elicitation_expired")
+        tool = ctx.get("tool")
+        if tool == "cb_dispatch":
+            if getattr(run, "client_context", None) is not ctx:
+                return ApprovalResult(False, "elicitation_expired")
+        elif tool == "cb_wait":
+            if ctx not in getattr(run, "wait_contexts", []):
+                return ApprovalResult(False, "elicitation_expired")
+            run_ids = ctx.get("run_ids")
+            if isinstance(run_ids, (tuple, list)) and run.run_id not in run_ids:
+                return ApprovalResult(False, "elicitation_expired")
+        else:
+            return ApprovalResult(False, "elicitation_expired")
+        message = (
+            spec.message
+            + "\n\n请在表单中明确确认：仅本次放行；拒绝、取消或超时都不会执行。"
+        )
+        requested_schema = {
+            "type": "object",
+            "properties": {
+                "allow_once": {
+                    "type": "boolean",
+                    "title": "仅允许一次",
+                    "description": "仅允许本次工具调用；不会持久授权",
+                }
+            },
+            "required": ["allow_once"],
+        }
+
+        def _still_active() -> bool:
+            return bool(
+                isinstance(ctx, dict)
+                and ctx.get("active") is True
+                and not self._closed
+                and not self._closing
+                and not self._input_closed.is_set()
+            )
+
+        try:
+            status, result = self._request_client(
+                "elicitation/create",
+                {"message": message, "requestedSchema": requested_schema},
+                timeout_s,
+                cancel_event,
+                is_still_active=_still_active,
+            )
+        except Exception:
+            return ApprovalResult(False, "elicitation_failed")
+        if status == "timeout":
+            return ApprovalResult(False, "elicitation_timeout")
+        if status == "cancelled":
+            return ApprovalResult(False, "elicitation_cancelled")
+        if status == "expired":
+            return ApprovalResult(False, "elicitation_expired")
+        if status != "ok" or not isinstance(result, dict):
+            return ApprovalResult(False, "elicitation_failed")
+        action = result.get("action")
+        if action == "decline":
+            return ApprovalResult(False, "elicitation_declined")
+        if action == "cancel":
+            return ApprovalResult(False, "elicitation_cancelled")
+        if not _still_active():
+            return ApprovalResult(False, "elicitation_expired")
+        if self._explicit_elicitation_confirm(result):
+            return ApprovalResult(True, "user_allowed_once")
+        return ApprovalResult(False, "elicitation_rejected")
+
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "cb_health":
             probe = args.get("probe", True)
@@ -572,6 +708,8 @@ class McpServer:
                 team=args.get("team"),
                 checks=args.get("checks"),
                 interactive=args.get("interactive"),
+                delivery=args.get("delivery"),
+                expected_cwd=args.get("expected_cwd"),
             )
             return self._tool_payload(self._success(result))
         if name == "cb_dispatch":
@@ -595,6 +733,8 @@ class McpServer:
                 checks=args.get("checks"),
                 interactive=args.get("interactive"),
                 client_context=ctx,
+                delivery=args.get("delivery"),
+                expected_cwd=args.get("expected_cwd"),
             )
             return self._tool_payload(self._success(result))
         if name == "cb_list_workspaces":
@@ -614,11 +754,13 @@ class McpServer:
                 )
             )
         if name == "cb_wait":
+            ctx = getattr(self._call_ctx, "value", None)
             result = self.manager.wait(
                 run_id=args.get("run_id"),
                 run_ids=args.get("run_ids"),
                 session_id=args.get("session_id"),
                 timeout_s=args.get("timeout_s"),
+                client_context=ctx,
             )
             return self._tool_payload(self._success(result))
         if name == "cb_status":
@@ -667,6 +809,24 @@ class McpServer:
                 title=args.get("title"),
                 workspace_id=args.get("workspace_id"),
                 path=args.get("path"),
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_usage":
+            result = self.manager.usage(
+                run_id=args.get("run_id"),
+                session_id=args.get("session_id"),
+                workspace_id=args.get("workspace_id"),
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_usage_report":
+            result = self.manager.usage_report()
+            return self._tool_payload(self._success(result))
+        if name == "cb_task_summary":
+            result = self.manager.task_summary(
+                run_id=args.get("run_id"),
+                session_id=args.get("session_id"),
+                workspace_id=args.get("workspace_id"),
+                limit=args.get("limit"),
             )
             return self._tool_payload(self._success(result))
         if name == "cb_call":
@@ -769,7 +929,7 @@ class McpServer:
     def _run_tools_call(self, request_id: Any, params: dict[str, Any]) -> None:
         name = params.get("name")
         ctx = {
-            "active": name == "cb_dispatch",
+            "active": name in ("cb_dispatch", "cb_wait"),
             "tool": name if isinstance(name, str) else None,
             "request_id": request_id,
         }

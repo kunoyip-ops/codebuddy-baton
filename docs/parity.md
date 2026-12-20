@@ -20,7 +20,7 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 | 会话活动 | `dsh_session_activity`（回合/子代理/后台作业/提醒） | `cb_session_activity`（仅桥内活动 run、队列、待审批、子进程） | 仅桥可见子集 |
 | 重命名会话/工作区 | 写入 Harness 状态 | `cb_rename_session` / `cb_rename_workspace` **仅本进程内存显示标题** | 语义不同，不改路径/磁盘 |
 | 代理调用 | `dsh_call` 可调用任意 dsh-baton 工具 | `cb_call` 只代理 6 个白名单工具（含 `cb_answer`）；未知名返回目录 | 精简白名单，不执行任意命令 |
-| 审批 | Harness 审批/问答 | 保留 `reject` / `native` / `hybrid` 与 `elicitation`；无模型可调用审批工具；`cb_answer` 只回答业务问题，不能代审批 | 原安全模型不变 |
+| 审批 | Harness 审批/问答 | 保留 `reject` / `native` / `hybrid` 与 `elicitation`；新增 `CB_BATON_APPROVAL_CHANNEL=client`（默认旧 `auto`）：hybrid/native 人工确认只走关联活跃 `cb_dispatch`/`cb_wait` 的 MCP form elicitation，绝不弹系统框，异步审批有界等待该 run 的 `cb_wait` 接管，低风险文档仍自动放行，command/跨目录仍本人确认，无能力/拒绝/超时/取消/过期 fail closed；新增默认关闭的 `CB_BATON_PREAUTH=project`（仅 hybrid+client）方案D项目预授权：严格匹配当前请求的 toolName/rawInput 后自动单次放行 cwd 内非敏感源码 Read/新建小 Write/唯一精确 Edit 和极小严格只读 ls/find/head 组合，git 保持人工，其余仍交人工；无模型可调用审批工具；`cb_answer` 不能代审批 | 原安全模型不变，新增纯客户端人工渠道与显式 opt-in 预授权 |
 | `checks` | 运行后自动跑项目检查命令 | `cb_send`/`cb_dispatch` 的 `checks` 接入 `cb_baton.checks` 固定白名单；仅任务成功后执行，每条命令单独原生人工确认（展示命令、cwd 与执行项目任意代码风险），reject 模式不执行，失败/未授权状态明确，取消清理进程树 | 语义近似，安全确认更严格 |
 | `team` | Harness Agent Teams 会话开关 | `team=true` 仅对**新建** ACP 会话追加官方 `--swarm --subagent-permission-mode default`；禁止同一会话混用 team/非 team；返回仅说明“已请求”，不保证实际组队或拆分任务 | 仅请求，不承诺结果 |
 | 结构化问答 | Harness `ask_user_question` / `dsh_answer` | 显式 `interactive=true` 才启用受限 `baton-question` JSON 约定，转为 `needs_input`；`cb_wait`/`cb_status` 返回当前问题；`cb_answer` 只提交当前问题选项或文字并在同一会话继续；限制大小与轮次，过期/取消/串单拒绝 | 协议不同，显式 opt-in |
@@ -122,7 +122,7 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 
 - **仅任务本身成功完成**（ACP `stopReason=end_turn`、未被取消、未审批拒绝、未转为 `needs_input`、未失败/不完整）后才执行检查；任务失败/取消/拒绝时不会触发任何检查授权或命令执行。
 - `reject` 模式（默认）：不调用 `run_checks`、不执行任何命令；若请求了 checks，run 以 `failed`、`error.code="checks_not_authorized"` 结束，`checks` 中每项为 `{command, ok:false, executed:false, reason:"approval_mode_reject"}`。
-- `native` 与 `hybrid`：**不会自动批准**（hybrid 的安全文档规则只用于 ACP 工具权限，不用于 checks）；每条命令执行前都调用 `run_checks` 的 `authorize(command)`，桥内每次弹出一次原生人工确认（`dialog_runner`，不是 MCP elicitation），消息包含：
+- `native` 与 `hybrid`：**不会自动批准**（hybrid 的安全文档规则只用于 ACP 工具权限，不用于 checks）；每条命令执行前都调用 `run_checks` 的 `authorize(command)`。`auto` 渠道每次弹出一次原生人工确认（`dialog_runner`）；`client` 渠道改为通过同一 run 关联的活跃 `cb_dispatch`/`cb_wait` 发送 MCP form elicitation，不调用系统弹窗，无能力/无关联等待/拒绝/超时/取消时安全拒绝（`checks_not_authorized`）。消息包含：
   - `工作目录: <cwd>`
   - `命令: <command>`
   - 明确风险提示：会在该项目中执行任意代码/项目脚本，可能修改文件、运行不受信任代码或访问网络。
@@ -231,7 +231,7 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 ## 10. 与旧接口和安全的兼容性
 
 - `task`、`effort`、`cb_send`、`cb_dispatch`、`cb_wait`、`cb_status`、`cb_cancel`、`cb_list_sessions`（`workspace_id`/`cwd`/`limit`/`include_history`）、`cb_list_workspaces`、`cb_create_workspace`、`cb_health`、`cb_list_models` 的原有字段与错误码保持。
-- 审批：默认仍为 `reject`；`native` 仍只接受唯一明确的 `allow_once`；`hybrid` 仍只自动放行 cwd 内安全的 `Read`/新建小文本 `Write`，其余转人工；没有新增模型可调用的批准工具。排队消息执行时重新经过完整审批流程，不复用任何旧审批。`checks` 在 native/hybrid 下也逐条原生人工确认，hybrid 不会自动批准检查命令；`cb_answer` 不参与任何审批。
+- 审批：默认仍为 `reject`；`native` 仍只接受唯一明确的 `allow_once`；`hybrid` 仍只自动放行 cwd 内安全的 `Read`/新建小文本 `Write`，其余转人工；没有新增模型可调用的批准工具。排队消息执行时重新经过完整审批流程，不复用任何旧审批。`checks` 在 native/hybrid 下也逐条人工确认，hybrid 不会自动批准检查命令；`cb_answer` 不参与任何审批。默认 `CB_BATON_APPROVAL_CHANNEL=auto` 保留旧的原生对话框回退；`client` 下 hybrid/native 绝不调用系统弹窗，只用关联活跃 `cb_dispatch`/`cb_wait` 的 form elicitation；异步审批先到会在 `cb_status` 显示 `waiting_approval` 并有界等待该 run 的 `cb_wait` 接管，多 run 并发绑定精确 run/调用不串单，取消/超时/拒绝/空表单/无能力/过期均 fail closed；安装器 `update` 保留已注册的渠道设置。
 - `checks` / `team` / `interactive` / `mode=interrupt` 均为可选增量参数；省略时保持旧行为：不跑检查、不追加 swarm 参数、不解析问题块、忙会话仍按 `session_busy`/`followup` 处理。
 - 工作区：所有发送（含排队）仍受 `CB_BATON_ROOTS` / `CB_BATON_WORKSPACE_HOME` 白名单、精确 cwd、workspace 归属和符号链接/隐藏目录规则约束；排队不会绕过白名单，也不会改变配置文件。
 - 状态裁剪：`MAX_RUNS`、`MAX_SESSIONS`、历史目录锁与持久化仅保留最小元数据（不写任务文本/回复）；内存 transcript 与队列保留在 session 对象中，受内存上限约束。
@@ -287,4 +287,5 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
   - 结构化问答：非 opt-in 不解析；`interactive=true` 输出受限块 -> `needs_input`，`cb_wait`/`cb_status` 返回问题；选项/标签/文字回答同一 run/session 续跑，重复/过期/取消后回答拒绝；无文字权限拒绝；轮次上限失败；非法/超限/多块失败；`cb_answer` 不代替 native 权限审批。通过 `[echo-prompt]` mock 断言初始/排队/中断及回答续跑的实际 `session/prompt` 均含约定且恰好一次，回显示例块不误判，非交互无约定，`cb_read_session` 原始用户记录不被包装污染。
   - interrupt：`steer` 仍拒绝并提示替代；正例取消旧任务、确认后等待 2 秒冷却再同会话发新消息且 turn 递增、旧任务不重发、文件副作用保留不回滚；冷却期间服务保持可响应、会话 busy、新 run 显示 `cooldown`/剩余毫秒；正常完成、确认超时、进程关闭、竞争取消均不发送新消息并给出明确错误码；待审批/待回答/排队/检查中/空闲/缺 session_id 均拒绝；冷却期间取消（新 run/会话/原 run）、状态变化（排队等）和 ACP 进程被杀均不发送不重试；检查取消后子进程被清理。
   - checks：reject 模式不执行且 `checks_not_authorized`；非法命令在发送前拒绝；native 两条命令各弹一次对话框，消息含命令/cwd/任意代码风险，全部通过 `completed` + `checks_ok`；拒绝不执行；失败检查 `checks_failed` + 退出码/summary；hybrid 仍需人工对话框（拒绝不执行、允许才执行）；失败任务不触发检查对话框。
+  - client 审批渠道（`tests/test_features.py::ClientApprovalChannelTests`）：hybrid+client 安全 Read 自动放行且系统弹窗/elicitation 均为 0，command/跨目录必弹 client 表单且系统弹窗为 0；异步 `cb_send` 先到审批在 `cb_status` 可见 `waiting_approval` 并有界等待该 run 的 `cb_wait` 接管成功，无 wait 超时 fail closed 且无后台请求；先 `cb_wait` 后审批直接经活跃 `cb_wait` 形成功；拒绝/空表单/别名/超时/取消/无能力/过期均 `approval_required` 或 `cancelled` 且系统弹窗 0；多 run 并发只等待 A 的 `cb_wait` 不能替 B 确认，`run_ids` 同时审批两份表单独立 id 不串单；checks 经 client 表单逐条确认/无能力或异步无 wait 安全拒绝；`CB_BATON_APPROVAL_CHANNEL` 配置默认值与非法值校验；安装器更新保留手动写入的 `client` 渠道。
 - `tests/test_checks.py` 覆盖 `cb_baton.checks` 本体：固定白名单解析、无 shell 固定 argv、严格 `authorize is True`、逐条确认、失败停止、超时/取消终止进程树、输出有界脱敏与环境隔离。

@@ -50,6 +50,10 @@ META_NAME = "meta.json"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 DEFAULT_APPROVAL = "native"
 APPROVAL_CHOICES = ("native", "reject", "hybrid")
+APPROVAL_CHANNELS = ("auto", "client", "silent")
+DEFAULT_APPROVAL_CHANNEL = "auto"
+PREAUTH_CHOICES = ("off", "project")
+DEFAULT_PREAUTH = "off"
 # Higher rank means stricter approval protection.  Updates without an explicit
 # --approval must never silently weaken an existing setting.
 APPROVAL_PROTECTION_RANK = {"hybrid": 1, "native": 2, "reject": 3}
@@ -586,6 +590,10 @@ def build_server(settings: "Settings") -> dict[str, Any]:
         env["CB_BATON_MODEL"] = settings.model
     if settings.cli_path:
         env["CB_BATON_CLI"] = settings.cli_path
+    if settings.approval_channel != DEFAULT_APPROVAL_CHANNEL:
+        env["CB_BATON_APPROVAL_CHANNEL"] = settings.approval_channel
+    if settings.preauth != DEFAULT_PREAUTH:
+        env["CB_BATON_PREAUTH"] = settings.preauth
     return {
         "command": settings.python,
         "args": [str(settings.install_dir / "bin" / "codebuddy-baton")],
@@ -1098,6 +1106,8 @@ class Settings:
     approval: str
     cli_path: str | None
     python: str
+    approval_channel: str = DEFAULT_APPROVAL_CHANNEL
+    preauth: str = DEFAULT_PREAUTH
 
 
 def _validate_model_approval(model: str, approval: str) -> None:
@@ -1105,6 +1115,16 @@ def _validate_model_approval(model: str, approval: str) -> None:
         raise InstallError("--model 必须是非空且不含控制字符的模型名")
     if approval not in APPROVAL_CHOICES:
         raise InstallError("--approval 必须是 native、reject 或 hybrid")
+
+
+def _validate_approval_channel(channel: str) -> None:
+    if channel not in APPROVAL_CHANNELS:
+        raise InstallError("--approval-channel 必须是 auto、client 或 silent")
+
+
+def _validate_preauth(preauth: str) -> None:
+    if preauth not in PREAUTH_CHOICES:
+        raise InstallError("--preauth 必须是 off 或 project")
 
 
 def _stricter_approval(a: str | None, b: str | None) -> str | None:
@@ -1135,6 +1155,91 @@ def _registered_approval(config_path: Path) -> str | None:
         return mode if mode in APPROVAL_CHOICES else None
     except InstallError:
         return None
+
+
+def _registered_approval_channel(config_path: Path) -> str | None:
+    """Read CB_BATON_APPROVAL_CHANNEL from an existing managed registration."""
+    try:
+        text = _read_config_text(config_path)
+        if text is None or not text.strip():
+            return None
+        parsed = _parse_toml_text(text, str(config_path))
+        server = _existing_server(parsed, str(config_path))
+        if not server_is_ours(server):
+            return None
+        env = server.get("env") if isinstance(server, dict) else None
+        if not isinstance(env, dict):
+            return None
+        value = env.get("CB_BATON_APPROVAL_CHANNEL")
+        if not isinstance(value, str):
+            return None
+        channel = value.strip().lower()
+        return channel if channel in APPROVAL_CHANNELS else None
+    except InstallError:
+        return None
+
+
+def _registered_preauth(config_path: Path) -> str | None:
+    """Return the pre-authorization setting from an existing managed registration.
+
+    A missing or invalid value on an existing managed registration is treated as
+    the safe default (off), so an update/install can never turn pre-authorization
+    on merely because an old meta.json recorded it.  None means there is no
+    usable managed registration to inherit from.
+    """
+    try:
+        text = _read_config_text(config_path)
+        if text is None or not text.strip():
+            return None
+        parsed = _parse_toml_text(text, str(config_path))
+        server = _existing_server(parsed, str(config_path))
+        if not server_is_ours(server):
+            return None
+        env = server.get("env") if isinstance(server, dict) else None
+        if not isinstance(env, dict):
+            return DEFAULT_PREAUTH
+        value = env.get("CB_BATON_PREAUTH")
+        if isinstance(value, str):
+            mode = value.strip().lower()
+            if mode in PREAUTH_CHOICES:
+                return mode
+        return DEFAULT_PREAUTH
+    except InstallError:
+        return None
+
+
+def _resolve_preauth_mode(
+    explicit: str | None,
+    old_meta: Mapping[str, Any] | None,
+    codex_config: Path,
+    codex_enabled: bool,
+) -> str:
+    """Resolve CB_BATON_PREAUTH without widening permissions on install/update.
+
+    Explicit --preauth always wins.  Otherwise the current managed Codex
+    registration is authoritative when Codex registration is enabled (a missing
+    or invalid value means off).  Only when no managed registration is available
+    do we fall back to the value recorded in meta.json, then to the default off.
+    """
+    if explicit is not None:
+        mode = str(explicit).strip().lower()
+        _validate_preauth(mode)
+        return mode
+    if codex_enabled:
+        registered = _registered_preauth(codex_config)
+        if registered is not None:
+            return registered
+    if old_meta is not None:
+        recorded = old_meta.get("preauth")
+        if isinstance(recorded, str) and recorded.strip():
+            mode = recorded.strip().lower()
+            if mode not in PREAUTH_CHOICES:
+                raise InstallError(
+                    f"安装记录中的预授权设置无效：{recorded!r}；"
+                    "请使用 --preauth off 或 --preauth project 明确指定。"
+                )
+            return mode
+    return DEFAULT_PREAUTH
 
 
 def _validate_layout(settings: Settings, env: Mapping[str, str]) -> None:
@@ -1209,6 +1314,17 @@ def _resolve_install_settings(args: argparse.Namespace, env: Mapping[str, str]) 
         or DEFAULT_APPROVAL
     ).strip().lower()
     _validate_model_approval(model, approval)
+    approval_channel = (
+        getattr(args, "approval_channel", None)
+        or env.get("CB_BATON_APPROVAL_CHANNEL")
+        or DEFAULT_APPROVAL_CHANNEL
+    ).strip().lower()
+    _validate_approval_channel(approval_channel)
+    # Pre-authorization is an explicit opt-in: never inherit it from the
+    # installer's ambient environment, otherwise an unrelated shell variable
+    # could widen permissions during install/update.
+    preauth = (getattr(args, "preauth", None) or DEFAULT_PREAUTH).strip().lower()
+    _validate_preauth(preauth)
     settings = Settings(
         install_dir=install_dir,
         bin_dir=bin_dir,
@@ -1217,6 +1333,8 @@ def _resolve_install_settings(args: argparse.Namespace, env: Mapping[str, str]) 
         codex_config=codex_config,
         model=model,
         approval=approval,
+        approval_channel=approval_channel,
+        preauth=preauth,
         cli_path=None,
         python=_python_executable(),
     )
@@ -1359,6 +1477,8 @@ def _build_meta(
         "cli_version": cli_version,
         "model": settings.model,
         "approval": settings.approval,
+        "approval_channel": settings.approval_channel,
+        "preauth": settings.preauth,
         "entry": "bin/codebuddy-baton",
         "files": files_manifest,
         "wrapper": {"path": str(wrapper_path), "sha256": wrapper_sha},
@@ -1645,6 +1765,12 @@ def _check(name: str, ok: bool, message: str, level: str = "error", **detail: An
 
 def _settings_from_meta(meta: Mapping[str, Any], python_exe: str, cli_path: str | None) -> Settings:
     try:
+        channel = str(
+            meta.get("approval_channel", DEFAULT_APPROVAL_CHANNEL)
+        ).strip().lower()
+        _validate_approval_channel(channel)
+        preauth = str(meta.get("preauth", DEFAULT_PREAUTH)).strip().lower()
+        _validate_preauth(preauth)
         return Settings(
             install_dir=Path(str(meta["install_dir"])),
             bin_dir=Path(str(meta["bin_dir"])),
@@ -1653,6 +1779,8 @@ def _settings_from_meta(meta: Mapping[str, Any], python_exe: str, cli_path: str 
             codex_config=Path(str(meta["codex_config"])),
             model=str(meta.get("model", DEFAULT_MODEL)),
             approval=str(meta.get("approval", DEFAULT_APPROVAL)),
+            approval_channel=channel,
+            preauth=preauth,
             cli_path=cli_path,
             python=python_exe,
         )
@@ -1847,6 +1975,8 @@ def collect_doctor(
                             codex_config=paths_settings.codex_config,
                             model=paths_settings.model,
                             approval=paths_settings.approval,
+                            approval_channel=paths_settings.approval_channel,
+                            preauth=paths_settings.preauth,
                             cli_path=cli_info.path,
                             python=str(meta.get("python") or _python_executable()),
                         ))
@@ -1977,6 +2107,9 @@ def cmd_install(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str
     codex_enabled = getattr(args, "codex", None)
     if codex_enabled is None:
         codex_enabled = True
+    settings.preauth = _resolve_preauth_mode(
+        getattr(args, "preauth", None), old_meta, settings.codex_config, bool(codex_enabled),
+    )
     if codex_enabled:
         _preflight_codex(settings.codex_config, force)
 
@@ -2019,6 +2152,8 @@ def cmd_install(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str
         "install_backup": apply_result.install_backup,
         "wrapper": str(apply_result.wrapper_path),
         "defaults": {"model": settings.model, "approval": settings.approval},
+        "approval_channel": settings.approval_channel,
+        "preauth": settings.preauth,
         "model_lock": _model_lock_info(settings.model),
         "warnings": warnings,
         "login": {"auth_verified": False, "guidance": LOGIN_GUIDANCE},
@@ -2028,6 +2163,7 @@ def cmd_install(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str
              f"  启动器：{apply_result.wrapper_path}",
              f"  {_model_summary(settings.model)}",
              f"  审批模式：{settings.approval}（CB_BATON_APPROVAL）",
+             f"  项目预授权：{settings.preauth}（CB_BATON_PREAUTH；默认 off）",
              f"  workspace home：{settings.workspace_home}",
              f"  Codex 配置：{apply_result.codex.get('config_path')}（{apply_result.codex.get('action')}）"]
     if apply_result.codex.get("backup"):
@@ -2141,6 +2277,35 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
             or DEFAULT_APPROVAL
         )
 
+    if getattr(args, "approval_channel", None):
+        resolved_channel = args.approval_channel.strip().lower()
+    else:
+        recorded_channel = old_meta.get("approval_channel")
+        if isinstance(recorded_channel, str) and recorded_channel.strip():
+            recorded_channel = recorded_channel.strip().lower()
+            if recorded_channel not in APPROVAL_CHANNELS:
+                raise InstallError(
+                    f"安装记录中的审批渠道无效：{recorded_channel!r}；"
+                    "请使用 --approval-channel 明确指定或重新运行 install。"
+                )
+        else:
+            recorded_channel = None
+        registered_channel = (
+            _registered_approval_channel(_expand_path(old_meta["codex_config"]))
+            if codex_enabled
+            else None
+        )
+        resolved_channel = (
+            registered_channel or recorded_channel or DEFAULT_APPROVAL_CHANNEL
+        )
+    _validate_approval_channel(resolved_channel)
+    resolved_preauth = _resolve_preauth_mode(
+        getattr(args, "preauth", None),
+        old_meta,
+        _expand_path(old_meta["codex_config"]),
+        codex_enabled,
+    )
+
     settings = Settings(
         install_dir=install_dir,
         bin_dir=_expand_path(old_meta["bin_dir"]),
@@ -2149,6 +2314,8 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         codex_config=_expand_path(old_meta["codex_config"]),
         model=(getattr(args, "model", None) or old_meta["model"]).strip(),
         approval=resolved_approval.strip().lower(),
+        approval_channel=resolved_channel,
+        preauth=resolved_preauth,
         cli_path=None,
         python=_python_executable(),
     )
@@ -2197,6 +2364,10 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         and old_meta.get("cli_path") == settings.cli_path
         and old_meta.get("model") == settings.model
         and old_meta.get("approval") == settings.approval
+        and old_meta.get(
+            "approval_channel", DEFAULT_APPROVAL_CHANNEL
+        ) == settings.approval_channel
+        and old_meta.get("preauth", DEFAULT_PREAUTH) == settings.preauth
         and bool(old_meta.get("codex_registered", False)) == codex_enabled
         and wrapper_ok
         and old_wrapper.get("sha256") == wrapper_sha
@@ -2212,12 +2383,15 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
             "codex": {"action": "unchanged", "changed": False, "backup": None},
             "install_backup": None, "cli": {"found": bool(cli_info.path), "path": cli_info.path, "version": cli_info.version, "installed_now": installed_now},
             "defaults": {"model": settings.model, "approval": settings.approval},
+            "approval_channel": settings.approval_channel,
+            "preauth": settings.preauth,
             "model_lock": _model_lock_info(settings.model),
             "warnings": warnings, "login": {"auth_verified": False, "guidance": LOGIN_GUIDANCE},
             "self_check": self_check,
         }
         lines = [f"codebuddy-baton 已是最新（{TARGET_VERSION}），文件与配置均无变化。"]
         lines.append(f"  {_model_summary(settings.model)}")
+        lines.append(f"  项目预授权：{settings.preauth}（CB_BATON_PREAUTH；默认 off）")
         lines.extend(_warnings_lines(warnings))
         lines.append(f"  {LOGIN_GUIDANCE}")
         return 0, result, lines
@@ -2241,6 +2415,8 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         "install_backup": apply_result.install_backup,
         "wrapper": str(apply_result.wrapper_path),
         "defaults": {"model": settings.model, "approval": settings.approval},
+        "approval_channel": settings.approval_channel,
+        "preauth": settings.preauth,
         "model_lock": _model_lock_info(settings.model),
         "warnings": warnings,
         "login": {"auth_verified": False, "guidance": LOGIN_GUIDANCE},
@@ -2253,7 +2429,7 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         lines.append(f"  Codex 配置备份：{apply_result.codex['backup']}")
     if apply_result.install_backup:
         lines.append(f"  旧安装备份：{apply_result.install_backup}")
-    lines.append(f"  {_model_summary(settings.model)}；审批模式：{settings.approval}；workspace home：{settings.workspace_home}")
+    lines.append(f"  {_model_summary(settings.model)}；审批模式：{settings.approval}；项目预授权：{settings.preauth}；workspace home：{settings.workspace_home}")
     if cli_info.path:
         lines.append(f"  CLI：{cli_info.path}（{cli_info.version}）")
     else:
@@ -2571,6 +2747,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--source", metavar="DIR", help="本地发布包/源码目录（默认：本安装器所在发布包的根目录）")
     p_install.add_argument("--model", metavar="MODEL", default=None, help=f"默认模型（默认：{DEFAULT_MODEL}，不写 CB_BATON_MODEL；选择非默认模型会写入 CB_BATON_MODEL 强制锁定）")
     p_install.add_argument("--approval", metavar="MODE", default=None, help=f"CB_BATON_APPROVAL（默认：{DEFAULT_APPROVAL}；可选 native/reject/hybrid）")
+    p_install.add_argument("--approval-channel", metavar="CHANNEL", default=None, help="CB_BATON_APPROVAL_CHANNEL（默认：auto；可选 auto/client/silent）")
+    p_install.add_argument("--preauth", metavar="MODE", default=None, help="CB_BATON_PREAUTH（默认：off；可选 off/project；project 仅显式 opt-in，仍需 hybrid 搭配 client 或 silent 才生效）")
     _add_cli_consent(p_install)
     _add_codex_toggle(p_install, "注册 Codex MCP（install 默认）", "不修改 Codex 配置", None)
     p_install.add_argument("--force", action="store_true", help="明确覆盖非本安装器管理的同名 Codex server / 安装目录 / 启动器（会先备份）")
@@ -2580,6 +2758,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--source", metavar="DIR", help="新发布包目录（默认：本安装器所在发布包根目录；仅本地目录）")
     p_update.add_argument("--model", metavar="MODEL", default=None, help=f"覆盖默认模型（{DEFAULT_MODEL} 解除锁定；非默认值写入 CB_BATON_MODEL 强制锁定）")
     p_update.add_argument("--approval", metavar="MODE", default=None, help="覆盖 CB_BATON_APPROVAL（native/reject/hybrid；不传时保留已有审批模式，不降低保护）")
+    p_update.add_argument("--approval-channel", metavar="CHANNEL", default=None, help="覆盖 CB_BATON_APPROVAL_CHANNEL（auto/client/silent；不传时保留已有渠道设置）")
+    p_update.add_argument("--preauth", metavar="MODE", default=None, help="覆盖 CB_BATON_PREAUTH（off/project；不传时保留已有预授权配置，默认 off）")
     p_update.add_argument("--allow-downgrade", action="store_true", help="允许安装比现有版本更旧的发布包")
     _add_cli_consent(p_update)
     _add_codex_toggle(p_update, "确保注册 Codex MCP", "跳过 Codex 配置修改", None)

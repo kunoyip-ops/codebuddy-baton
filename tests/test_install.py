@@ -941,6 +941,270 @@ class InstallerUpdateTests(InstallerTestBase):
         new_meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(new_meta["approval"], "hybrid")
 
+    def test_update_preserves_manually_configured_approval_channel(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        install = self.run_installer(
+            self.install_args(
+                ["--approval", "hybrid", "--no-install-cli", "--json"],
+                cli=cli,
+            ),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        self.assertNotIn(
+            "CB_BATON_APPROVAL_CHANNEL", self.server()["env"]
+        )
+        text = self.codex_config.read_text(encoding="utf-8")
+        updated_text = text.replace(
+            'CB_BATON_APPROVAL = "hybrid"',
+            'CB_BATON_APPROVAL = "hybrid"\nCB_BATON_APPROVAL_CHANNEL = "client"',
+            1,
+        )
+        self.assertNotEqual(text, updated_text)
+        self.write_config(updated_text)
+
+        pkg = self.make_package(
+            self.case_dir / "pkg approval channel update",
+            marker="# approval channel update marker\n",
+        )
+        update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"],
+            env=env,
+            script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(update.returncode, 0, update.stderr + update.stdout)
+        result = self.parse_json(update)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["approval_channel"], "client")
+        self.assertEqual(self.server()["env"]["CB_BATON_APPROVAL_CHANNEL"], "client")
+        new_meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(new_meta["approval_channel"], "client")
+
+    def test_preauth_default_off_and_explicit_modes_do_not_expand_other_permissions(self) -> None:
+        cli = self.make_fake_cli()
+        # An ambient env var must not silently opt the installed service in.
+        env = self.base_env({"CB_BATON_PREAUTH": "project"})
+        install = self.run_installer(
+            self.install_args(["--no-install-cli", "--json"], cli=cli), env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        result = self.parse_json(install)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["preauth"], "off")
+        server_env = self.server()["env"]
+        self.assertNotIn("CB_BATON_PREAUTH", server_env)
+        self.assertEqual(server_env["CB_BATON_APPROVAL"], "native")
+        self.assertNotIn("CB_BATON_APPROVAL_CHANNEL", server_env)
+        meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["preauth"], "off")
+
+        project = self.run_installer(
+            self.install_args(["--preauth", "project", "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(project.returncode, 0, project.stderr + project.stdout)
+        project_result = self.parse_json(project)
+        self.assertTrue(project_result["ok"])
+        self.assertEqual(project_result["codex"]["action"], "updated")
+        self.assertEqual(project_result["preauth"], "project")
+        project_env = self.server()["env"]
+        self.assertEqual(project_env["CB_BATON_PREAUTH"], "project")
+        # Explicit preauth opt-in only writes CB_BATON_PREAUTH; the installer
+        # must not also loosen approval mode or channel to make it effective.
+        self.assertEqual(project_env["CB_BATON_APPROVAL"], "native")
+        self.assertNotIn("CB_BATON_APPROVAL_CHANNEL", project_env)
+        meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["preauth"], "project")
+
+        off = self.run_installer(
+            self.install_args(["--preauth", "off", "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(off.returncode, 0, off.stderr + off.stdout)
+        off_result = self.parse_json(off)
+        self.assertTrue(off_result["ok"])
+        self.assertEqual(off_result["preauth"], "off")
+        off_env = self.server()["env"]
+        self.assertNotIn("CB_BATON_PREAUTH", off_env)
+        self.assertEqual(off_env["CB_BATON_APPROVAL"], "native")
+        self.assertNotIn("CB_BATON_APPROVAL_CHANNEL", off_env)
+        meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["preauth"], "off")
+
+    def test_install_and_update_preserve_manual_project_preauth_until_explicit_off(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        install = self.run_installer(
+            self.install_args(
+                ["--approval", "hybrid", "--approval-channel", "client", "--no-install-cli", "--json"],
+                cli=cli,
+            ),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        self.assertNotIn("CB_BATON_PREAUTH", self.server()["env"])
+
+        # Simulate a pre-existing manual/legacy registration: project is in the
+        # managed Codex block, while the old installer's meta.json had no field.
+        text = self.codex_config.read_text(encoding="utf-8")
+        anchor = 'CB_BATON_APPROVAL = "hybrid"'
+        manual_text = text.replace(anchor, anchor + '\nCB_BATON_PREAUTH = "project"', 1)
+        self.assertNotEqual(manual_text, text)
+        self.write_config(manual_text)
+        manual_bytes = self.codex_config.read_bytes()
+        meta_path = self.install_dir / "meta.json"
+        old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        old_meta.pop("preauth", None)
+        meta_path.write_text(json.dumps(old_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        # Re-running install without --preauth must not drop the existing project.
+        reinstall = self.run_installer(
+            self.install_args(
+                ["--approval", "hybrid", "--approval-channel", "client", "--no-install-cli", "--json"],
+                cli=cli,
+            ),
+            env=env,
+        )
+        self.assertEqual(reinstall.returncode, 0, reinstall.stderr + reinstall.stdout)
+        reinstalled = self.parse_json(reinstall)
+        self.assertTrue(reinstalled["ok"])
+        self.assertEqual(reinstalled["preauth"], "project")
+        self.assertEqual(reinstalled["codex"]["action"], "unchanged")
+        self.assertEqual(self.codex_config.read_bytes(), manual_bytes)
+        self.assertEqual(self.server()["env"]["CB_BATON_PREAUTH"], "project")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["preauth"], "project")
+
+        # Update from a local package without --preauth also preserves it.
+        pkg = self.make_package(
+            self.case_dir / "pkg preauth update",
+            marker="# preauth update marker\n",
+        )
+        update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"],
+            env=env,
+            script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(update.returncode, 0, update.stderr + update.stdout)
+        updated = self.parse_json(update)
+        self.assertTrue(updated["ok"])
+        self.assertEqual(updated["preauth"], "project")
+        self.assertEqual(updated["approval_channel"], "client")
+        updated_env = self.server()["env"]
+        self.assertEqual(updated_env["CB_BATON_PREAUTH"], "project")
+        self.assertEqual(updated_env["CB_BATON_APPROVAL"], "hybrid")
+        self.assertEqual(updated_env["CB_BATON_APPROVAL_CHANNEL"], "client")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["preauth"], "project")
+
+        healthy = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(healthy.returncode, 0, healthy.stdout + healthy.stderr)
+        self.assertTrue(self.parse_json(healthy)["ok"])
+
+        # Explicit --preauth off removes the opt-in while preserving approval.
+        off = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--preauth", "off", "--json"],
+            env=env,
+            script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(off.returncode, 0, off.stderr + off.stdout)
+        off_result = self.parse_json(off)
+        self.assertTrue(off_result["ok"])
+        self.assertTrue(off_result["changed"])
+        self.assertEqual(off_result["preauth"], "off")
+        self.assertEqual(off_result["codex"]["action"], "updated")
+        self.assertTrue(Path(off_result["codex"]["backup"]).is_file())
+        off_env = self.server()["env"]
+        self.assertNotIn("CB_BATON_PREAUTH", off_env)
+        self.assertEqual(off_env["CB_BATON_APPROVAL"], "hybrid")
+        self.assertEqual(off_env["CB_BATON_APPROVAL_CHANNEL"], "client")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["preauth"], "off")
+
+        healthy_off = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(healthy_off.returncode, 0, healthy_off.stdout + healthy_off.stderr)
+        self.assertTrue(self.parse_json(healthy_off)["ok"])
+
+    def test_update_does_not_reenable_preauth_from_stale_meta(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        install = self.run_installer(
+            self.install_args(
+                ["--approval", "hybrid", "--approval-channel", "client", "--preauth", "project",
+                 "--no-install-cli", "--json"],
+                cli=cli,
+            ),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        self.assertEqual(self.server()["env"]["CB_BATON_PREAUTH"], "project")
+        meta_path = self.install_dir / "meta.json"
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["preauth"], "project")
+
+        # The user disables preauth in the actual registration without touching
+        # the stale meta.json value.  Updating must not turn it back on.
+        text = self.codex_config.read_text(encoding="utf-8")
+        disabled = text.replace('CB_BATON_PREAUTH = "project"\n', "", 1)
+        self.assertNotEqual(disabled, text)
+        self.write_config(disabled)
+
+        doctor = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(doctor.returncode, 1, doctor.stdout + doctor.stderr)
+        codex_check = {c["name"]: c for c in self.parse_json(doctor)["checks"]}["codex"]
+        self.assertFalse(codex_check["ok"])
+        self.assertIn("env.CB_BATON_PREAUTH", codex_check["detail"]["mismatched_fields"])
+
+        update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"], env=env,
+        )
+        self.assertEqual(update.returncode, 0, update.stderr + update.stdout)
+        result = self.parse_json(update)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["preauth"], "off")
+        env_cfg = self.server()["env"]
+        self.assertNotIn("CB_BATON_PREAUTH", env_cfg)
+        self.assertEqual(env_cfg["CB_BATON_APPROVAL"], "hybrid")
+        self.assertEqual(env_cfg["CB_BATON_APPROVAL_CHANNEL"], "client")
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["preauth"], "off")
+
+    def test_invalid_preauth_is_rejected_before_any_change(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        self.write_config(UNRELATED_CONFIG)
+        bad_install = self.run_installer(
+            self.install_args(["--preauth", "all", "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(bad_install.returncode, 1, bad_install.stdout + bad_install.stderr)
+        result = self.parse_json(bad_install)
+        self.assertFalse(result["ok"])
+        self.assertIn("--preauth", result["error"])
+        self.assertEqual(self.codex_config.read_text(encoding="utf-8"), UNRELATED_CONFIG)
+        self.assertFalse(self.install_dir.exists())
+        self.assertFalse(installer._wrapper_path(self.bin_dir).exists())
+        self.assertEqual(self.log_lines(), [])
+
+        install = self.run_installer(
+            self.install_args(["--no-install-cli", "--json"], cli=cli), env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        config_before = self.codex_config.read_bytes()
+        meta_path = self.install_dir / "meta.json"
+        meta_before = meta_path.read_bytes()
+        log_before = self.log_lines()
+        bad_update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--preauth", "all", "--json"],
+            env=env,
+        )
+        self.assertEqual(bad_update.returncode, 1, bad_update.stdout + bad_update.stderr)
+        bad_result = self.parse_json(bad_update)
+        self.assertFalse(bad_result["ok"])
+        self.assertIn("--preauth", bad_result["error"])
+        self.assertEqual(self.codex_config.read_bytes(), config_before)
+        self.assertEqual(meta_path.read_bytes(), meta_before)
+        self.assertEqual(self.log_lines(), log_before)
+
     def test_update_does_not_lower_approval_protection(self) -> None:
         cli = self.make_fake_cli()
         env = self.base_env()
@@ -1263,6 +1527,31 @@ class InstallerUnitTests(unittest.TestCase):
         self.assertIn("可按任务切换", installer._model_summary(installer.DEFAULT_MODEL))
         self.assertIn("强制锁定", installer._model_summary("custom-model"))
         self.assertIn("--model deepseek-v4.1-flash", installer._model_summary("custom-model"))
+
+    def test_preauth_validation_and_registration_is_opt_in(self) -> None:
+        installer._validate_preauth("off")
+        installer._validate_preauth("project")
+        with self.assertRaises(installer.InstallError):
+            installer._validate_preauth("all")
+        common = dict(
+            install_dir=Path("/abs/install dir"),
+            bin_dir=Path("/abs/bin dir"),
+            data_dir=Path("/abs/data dir"),
+            workspace_home=Path("/abs/data dir/workspaces"),
+            codex_config=Path("/abs/codex config/config.toml"),
+            model=installer.DEFAULT_MODEL,
+            approval="native",
+            cli_path=None,
+            python="/abs/python3.11",
+        )
+        default = installer.build_server(installer.Settings(**common))
+        self.assertNotIn("CB_BATON_PREAUTH", default["env"])
+        explicit_off = installer.build_server(installer.Settings(preauth="off", **common))
+        self.assertNotIn("CB_BATON_PREAUTH", explicit_off["env"])
+        project = installer.build_server(installer.Settings(preauth="project", **common))
+        self.assertEqual(project["env"]["CB_BATON_PREAUTH"], "project")
+        self.assertEqual(project["env"]["CB_BATON_APPROVAL"], "native")
+        self.assertNotIn("CB_BATON_APPROVAL_CHANNEL", project["env"])
 
     def test_default_path_mapping_for_macos_and_windows(self) -> None:
         home = "/synthetic/home with space"

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -22,7 +23,7 @@ for entry in (str(ROOT), str(TESTS_DIR)):
         sys.path.insert(0, entry)
 
 from cb_baton.config import load_config  # noqa: E402
-from cb_baton import interactive  # noqa: E402
+from cb_baton import hybrid, interactive  # noqa: E402
 from test_mcp_mock import McpClient, process_alive  # noqa: E402
 
 CHECK_PY = "python -m unittest discover -s tests"
@@ -76,6 +77,7 @@ def dialog_client(
     approval: str = "native",
     mode: str = "allow",
     timeout: str = "5",
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[McpClient, dict[str, Path]]:
     files = {
         "capture": control_dir / "capture.jsonl",
@@ -92,6 +94,8 @@ def dialog_client(
         "CB_TEST_DIALOG_RELEASE": str(files["release"]),
         "CB_TEST_DIALOG_MARKER": str(files["marker"]),
     }
+    if extra_env:
+        env.update(extra_env)
     client = McpClient(env, server_cmd=[sys.executable, FAKE_DIALOG_SERVER])
     return client, files
 
@@ -168,6 +172,20 @@ class FeatureConfigAndParserTests(unittest.TestCase):
                 },
                 text="free",
             )
+
+    def test_approval_channel_config_default_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            default = load_config(self._env(tmp))
+            self.assertEqual(default.approval_channel, "auto")
+            client_cfg = load_config(
+                self._env(tmp, CB_BATON_APPROVAL_CHANNEL="client")
+            )
+            self.assertEqual(client_cfg.approval_channel, "client")
+            self.assertTrue(client_cfg.ready_for_send)
+            bad = load_config(self._env(tmp, CB_BATON_APPROVAL_CHANNEL="native"))
+            self.assertEqual(bad.approval_channel, "invalid")
+            self.assertIsNone(bad.backend)
+            self.assertTrue(any("CB_BATON_APPROVAL_CHANNEL" in item for item in bad.errors))
 
 
 class TeamModeTests(unittest.TestCase):
@@ -1177,6 +1195,671 @@ class InterruptModeTests(unittest.TestCase):
                 client.close()
 
 
+class ClientApprovalChannelTests(unittest.TestCase):
+    def _client(
+        self,
+        control: Path,
+        *,
+        timeout: str = "5",
+        approval: str = "hybrid",
+        dialog_mode: str = "allow",
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[McpClient, dict[str, Path]]:
+        env = {"CB_BATON_APPROVAL_CHANNEL": "client"}
+        if extra_env:
+            env.update(extra_env)
+        return dialog_client(
+            control,
+            approval=approval,
+            mode=dialog_mode,
+            timeout=timeout,
+            extra_env=env,
+        )
+
+    def test_hybrid_client_safe_docs_auto_and_command_cross_dir_require_form(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(
+                Path(control),
+                extra_env={
+                    "CB_MOCK_PERMISSION_TOOL": "Read",
+                    "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/safe.md"}
+                    ),
+                },
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "safe.md").write_text("docs\n", encoding="utf-8")
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "task": "[permission-custom] safe read",
+                        "wait_timeout_s": 5,
+                    },
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "auto_allow_once")
+                self.assertEqual(dialog_captures(files["capture"]), [])
+                self.assertEqual(client.elicitation_requests, [])
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertEqual(health["approval"]["mode"], "hybrid")
+                self.assertEqual(health["approval"]["channel"], "client")
+                self.assertTrue(health["approval"]["client_only"])
+                self.assertFalse(health["approval"]["native_dialog_allowed"])
+                self.assertTrue(health["approval"]["client_form_required"])
+                self.assertTrue(
+                    health["approval"]["policy"]["auto_allow_safe_read_documents"]
+                )
+            finally:
+                client.close()
+
+        # A command is never auto-approved; hybrid+client must use the client form.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control))
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "task": "[permission] run command",
+                        "wait_timeout_s": 5,
+                    },
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(payload["approval"]["reason"], "user_allowed_once")
+                self.assertEqual(dialog_captures(files["capture"]), [])
+                self.assertEqual(len(client.elicitation_requests), 1)
+                message = client.elicitation_requests[0]["params"]["message"]
+                self.assertIn("工作目录:", message)
+                self.assertIn("操作: Mock execute command", message)
+                schema = client.elicitation_requests[0]["params"]["requestedSchema"]
+                self.assertEqual(
+                    schema["properties"]["allow_once"]["type"], "boolean"
+                )
+                self.assertEqual(schema["required"], ["allow_once"])
+            finally:
+                client.close()
+
+        # Cross-directory Read must still ask the human through the client form.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(
+                Path(control),
+                extra_env={
+                    "CB_MOCK_PERMISSION_TOOL": "Read",
+                    "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/../outside.md"}
+                    ),
+                },
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                (client.base / "outside.md").write_text("outside\n", encoding="utf-8")
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "task": "[permission-custom] cross dir",
+                        "wait_timeout_s": 5,
+                    },
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+    def test_async_approval_before_wait_takes_over_and_bounded_timeout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control))
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                sent, err = client.call_tool(
+                    "cb_send", {"task": "[permission] async approval first"}
+                )
+                self.assertFalse(err, sent)
+                wait_for(
+                    lambda: client.call_tool(
+                        "cb_status", {"run_id": sent["run_id"]}
+                    )[0].get("state")
+                    == "waiting_approval"
+                )
+                status, _ = client.call_tool(
+                    "cb_status", {"run_id": sent["run_id"]}
+                )
+                self.assertEqual(status["state"], "waiting_approval")
+                self.assertIn("pending_approval", status)
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+
+                waited, werr = client.call_tool(
+                    "cb_wait", {"run_id": sent["run_id"], "timeout_s": 5}
+                )
+                self.assertFalse(werr, waited)
+                ended = waited["ended"][0]
+                self.assertEqual(ended["state"], "completed")
+                self.assertEqual(ended["approval"]["decision"], "allow_once")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        # No cb_wait arrives: bounded wait fails closed, with no unsolicited
+        # elicitation and no native dialog.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="0.4")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                sent, err = client.call_tool(
+                    "cb_send", {"task": "[permission] async no waiter"}
+                )
+                self.assertFalse(err, sent)
+                wait_for(
+                    lambda: client.call_tool(
+                        "cb_status", {"run_id": sent["run_id"]}
+                    )[0].get("state")
+                    == "waiting_approval"
+                )
+                wait_for(
+                    lambda: client.call_tool(
+                        "cb_status", {"run_id": sent["run_id"]}
+                    )[0].get("state")
+                    == "failed",
+                    timeout=3.0,
+                )
+                waited, _ = client.call_tool(
+                    "cb_wait", {"run_id": sent["run_id"], "timeout_s": 5}
+                )
+                ended = waited["ended"][0]
+                self.assertEqual(ended["state"], "failed")
+                self.assertEqual(ended["error"]["code"], "approval_required")
+                self.assertEqual(ended["approval"]["decision"], "cancelled")
+                self.assertIn("elicitation_timeout", ended["approval"]["reason"])
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+    def test_wait_before_approval_uses_active_cb_wait_form(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control))
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                sent, err = client.call_tool(
+                    "cb_send", {"task": "[permission-delay:0.3] wait first"}
+                )
+                self.assertFalse(err, sent)
+                waited, werr = client.call_tool(
+                    "cb_wait", {"run_id": sent["run_id"], "timeout_s": 5}
+                )
+                self.assertFalse(werr, waited)
+                ended = waited["ended"][0]
+                self.assertEqual(ended["state"], "completed")
+                self.assertEqual(ended["approval"]["decision"], "allow_once")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+    def test_reject_empty_timeout_cancel_nocap_and_expired_fail_closed(self) -> None:
+        cases: list[tuple[str, Any, str, str]] = [
+            (
+                "decline",
+                lambda request: {"action": "decline"},
+                "reject",
+                "elicitation_declined",
+            ),
+            (
+                "empty",
+                lambda request: {"action": "accept", "content": {}},
+                "reject",
+                "elicitation_rejected",
+            ),
+            (
+                "alias",
+                lambda request: {"action": "accept", "content": {"allow": True}},
+                "reject",
+                "elicitation_rejected",
+            ),
+        ]
+        for name, handler, decision, reason in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(
+                prefix="cb-baton-channel-"
+            ) as control:
+                client, files = self._client(Path(control))
+                try:
+                    client.initialize({"elicitation": {"form": {}}})
+                    client.elicitation_handler = handler
+                    payload, err = client.call_tool(
+                        "cb_dispatch",
+                        {"task": "[permission] reject form", "wait_timeout_s": 5},
+                    )
+                    self.assertFalse(err, payload)
+                    self.assertEqual(payload["state"], "failed")
+                    self.assertEqual(payload["error"]["code"], "approval_required")
+                    self.assertEqual(payload["approval"]["decision"], decision)
+                    self.assertIn(reason, payload["approval"]["reason"])
+                    self.assertEqual(len(client.elicitation_requests), 1)
+                    self.assertEqual(dialog_captures(files["capture"]), [])
+                finally:
+                    client.close()
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="0.3")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: None
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission] timeout form", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "failed")
+                self.assertEqual(payload["error"]["code"], "approval_required")
+                self.assertEqual(payload["approval"]["decision"], "cancelled")
+                self.assertIn("elicitation_timeout", payload["approval"]["reason"])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        # No form capability: client-only channel fails closed and never opens
+        # a native dialog.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control))
+            try:
+                client.initialize()
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission] no capability", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "failed")
+                self.assertEqual(payload["error"]["code"], "approval_required")
+                self.assertEqual(payload["approval"]["decision"], "reject")
+                self.assertIn("elicitation_unavailable", payload["approval"]["reason"])
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        # Cancellation while a client form is pending.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="10")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                release = threading.Event()
+
+                def blocking_handler(request: dict[str, Any]) -> dict[str, Any]:
+                    release.wait(5.0)
+                    return {"action": "accept", "content": {"allow_once": True}}
+
+                client.elicitation_handler = blocking_handler
+                box: dict[str, Any] = {}
+
+                def run_dispatch() -> None:
+                    box["value"] = client.call_tool(
+                        "cb_dispatch",
+                        {
+                            "task": "[permission] cancel form",
+                            "wait_timeout_s": 10,
+                        },
+                        timeout=15.0,
+                    )
+
+                worker = threading.Thread(target=run_dispatch, daemon=True)
+                worker.start()
+                client.wait_elicitation(timeout=5.0)
+                status, _ = client.call_tool("cb_status", {})
+                run_id = status["active_runs"][0]["run_id"]
+                cancelled, cancel_err = client.call_tool(
+                    "cb_cancel", {"run_id": run_id}
+                )
+                self.assertFalse(cancel_err, cancelled)
+                release.set()
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+                payload, err = box["value"]
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "cancelled")
+                self.assertEqual(payload["error"]["code"], "cancelled")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        # A late accept after the associated cb_dispatch timed out is expired.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="5")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                release = threading.Event()
+
+                def late_accept(request: dict[str, Any]) -> dict[str, Any]:
+                    release.wait(5.0)
+                    return {"action": "accept", "content": {"allow_once": True}}
+
+                client.elicitation_handler = late_accept
+                box: dict[str, Any] = {}
+
+                def run_dispatch_late() -> None:
+                    box["value"] = client.call_tool(
+                        "cb_dispatch",
+                        {
+                            "task": "[permission] expire form",
+                            "wait_timeout_s": 0.6,
+                        },
+                        timeout=10.0,
+                    )
+
+                worker = threading.Thread(target=run_dispatch_late, daemon=True)
+                worker.start()
+                client.wait_elicitation(timeout=5.0)
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+                payload, _ = box["value"]
+                self.assertTrue(payload["wait_timed_out"])
+                run_id = payload["run_id"]
+                release.set()
+                waited, werr = client.call_tool(
+                    "cb_wait", {"run_id": run_id, "timeout_s": 5}
+                )
+                self.assertFalse(werr, waited)
+                ended = waited["ended"][0]
+                self.assertEqual(ended["state"], "failed")
+                self.assertEqual(ended["error"]["code"], "approval_required")
+                self.assertEqual(ended["approval"]["decision"], "reject")
+                self.assertIn("elicitation_expired", ended["approval"]["reason"])
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+    def test_multi_run_and_concurrent_forms_do_not_cross_talk(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="1")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                run_a, _ = client.call_tool(
+                    "cb_send", {"task": "[permission] run A"}
+                )
+                run_b, _ = client.call_tool(
+                    "cb_send", {"task": "[permission] run B"}
+                )
+                for run in (run_a, run_b):
+                    wait_for(
+                        lambda rid=run["run_id"]: client.call_tool(
+                            "cb_status", {"run_id": rid}
+                        )[0].get("state")
+                        == "waiting_approval"
+                    )
+                # Only A's cb_wait is active; B must not borrow A's context.
+                a_done, _ = client.call_tool(
+                    "cb_wait", {"run_id": run_a["run_id"], "timeout_s": 5}
+                )
+                self.assertEqual(a_done["ended"][0]["state"], "completed")
+                wait_for(
+                    lambda: client.call_tool(
+                        "cb_status", {"run_id": run_b["run_id"]}
+                    )[0].get("state")
+                    == "failed",
+                    timeout=3.0,
+                )
+                b_done, _ = client.call_tool(
+                    "cb_wait", {"run_id": run_b["run_id"], "timeout_s": 5}
+                )
+                b_ended = b_done["ended"][0]
+                self.assertEqual(b_ended["state"], "failed")
+                self.assertEqual(b_ended["error"]["code"], "approval_required")
+                self.assertIn("elicitation_timeout", b_ended["approval"]["reason"])
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="5")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                run_c, _ = client.call_tool(
+                    "cb_send", {"task": "[permission] run C"}
+                )
+                run_d, _ = client.call_tool(
+                    "cb_send", {"task": "[permission] run D"}
+                )
+                for run in (run_c, run_d):
+                    wait_for(
+                        lambda rid=run["run_id"]: client.call_tool(
+                            "cb_status", {"run_id": rid}
+                        )[0].get("state")
+                        == "waiting_approval"
+                    )
+                waited, _ = client.call_tool(
+                    "cb_wait",
+                    {
+                        "run_ids": [run_c["run_id"], run_d["run_id"]],
+                        "timeout_s": 5,
+                    },
+                )
+                ended_ids = {item["run_id"] for item in waited["ended"]}
+                remaining = [run_c, run_d]
+                while not all(
+                    item["run_id"] in ended_ids for item in (run_c, run_d)
+                ):
+                    target = next(
+                        item for item in remaining
+                        if item["run_id"] not in ended_ids
+                    )
+                    more, _ = client.call_tool(
+                        "cb_wait",
+                        {"run_id": target["run_id"], "timeout_s": 5},
+                    )
+                    ended_ids.update(item["run_id"] for item in more["ended"])
+                self.assertEqual(len(ended_ids), 2)
+                self.assertEqual(len(client.elicitation_requests), 2)
+                self.assertEqual(
+                    len({item.get("id") for item in client.elicitation_requests}), 2
+                )
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+    def test_checks_use_same_client_channel_or_safe_deny(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control))
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                write_project_test(client.project)
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "task": "run checks through client",
+                        "checks": [CHECK_PY, CHECK_PY3],
+                        "wait_timeout_s": 15,
+                    },
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertTrue(payload["checks_ok"])
+                self.assertEqual(len(payload["checks"]), 2)
+                self.assertEqual(len(client.elicitation_requests), 2)
+                message = client.elicitation_requests[0]["params"]["message"]
+                self.assertIn(f"命令: {CHECK_PY}", message)
+                self.assertIn(f"工作目录: {client.project}", message)
+                self.assertIn("执行任意代码", message)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control))
+            try:
+                client.initialize()
+                marker = str(client.project / "executed.txt")
+                write_project_test(client.project, marker=marker)
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "task": "checks without capability",
+                        "checks": [CHECK_PY],
+                        "wait_timeout_s": 10,
+                    },
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "failed")
+                self.assertEqual(payload["error"]["code"], "checks_not_authorized")
+                self.assertFalse(Path(marker).exists())
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        # Async checks can also be confirmed by the active cb_wait form.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="5")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                write_project_test(client.project)
+                sent, err = client.call_tool(
+                    "cb_send",
+                    {"task": "async checks wait takeover", "checks": [CHECK_PY]},
+                )
+                self.assertFalse(err, sent)
+                waited, werr = client.call_tool(
+                    "cb_wait", {"run_id": sent["run_id"], "timeout_s": 15}
+                )
+                self.assertFalse(werr, waited)
+                ended = waited["ended"][0]
+                self.assertEqual(ended["state"], "completed")
+                self.assertTrue(ended["checks_ok"])
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+        # Async checks without cb_wait are safely denied after the bounded wait.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), timeout="0.4")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                marker = str(client.project / "executed.txt")
+                write_project_test(client.project, marker=marker)
+                sent, err = client.call_tool(
+                    "cb_send",
+                    {
+                        "task": "async checks no wait",
+                        "checks": [CHECK_PY],
+                    },
+                )
+                self.assertFalse(err, sent)
+                wait_for(
+                    lambda: client.call_tool(
+                        "cb_status", {"run_id": sent["run_id"]}
+                    )[0].get("state")
+                    == "failed",
+                    timeout=3.0,
+                )
+                waited, _ = client.call_tool(
+                    "cb_wait", {"run_id": sent["run_id"], "timeout_s": 5}
+                )
+                ended = waited["ended"][0]
+                self.assertEqual(ended["state"], "failed")
+                self.assertEqual(ended["error"]["code"], "checks_not_authorized")
+                self.assertFalse(Path(marker).exists())
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+    def test_client_channel_native_uses_form_and_reject_stays_reject(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), approval="native")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission] native client", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertEqual(health["approval"]["mode"], "native")
+                self.assertEqual(health["approval"]["channel"], "client")
+                self.assertEqual(
+                    health["approval"]["manual_channel"],
+                    "elicitation_for_active_cb_dispatch_or_cb_wait",
+                )
+            finally:
+                client.close()
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-channel-") as control:
+            client, files = self._client(Path(control), approval="reject")
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission] reject client", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "failed")
+                self.assertEqual(payload["error"]["code"], "approval_required")
+                self.assertEqual(payload["approval"]["decision"], "reject")
+                self.assertIn("mode_reject", payload["approval"]["reason"])
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+
 class ChecksIntegrationTests(unittest.TestCase):
     def test_reject_mode_never_executes_and_invalid_checks_rejected(self) -> None:
         client = McpClient()
@@ -1330,6 +2013,965 @@ class ChecksIntegrationTests(unittest.TestCase):
                 self.assertFalse(err, allowed)
                 self.assertEqual(allowed["state"], "completed")
                 self.assertEqual(len(dialog_captures(files["capture"])), 1)
+            finally:
+                client.close()
+
+
+class ProjectPreauthTests(unittest.TestCase):
+    """Offline tests for opt-in CB_BATON_PREAUTH=project (hybrid+client only)."""
+
+    def _config_env(self, root: str, **extra: str) -> dict[str, str]:
+        env = {"CB_BATON_BACKEND": "mock", "CB_BATON_ROOTS": root}
+        env.update(extra)
+        return env
+
+    def test_preauth_config_default_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-cfg-") as tmp:
+            default = load_config(self._config_env(tmp))
+            self.assertEqual(default.preauth, "off")
+            project = load_config(
+                self._config_env(tmp, CB_BATON_PREAUTH=" Project ")
+            )
+            self.assertEqual(project.preauth, "project")
+            off = load_config(
+                self._config_env(tmp, CB_BATON_PREAUTH="off")
+            )
+            self.assertEqual(off.preauth, "off")
+            bad = load_config(
+                self._config_env(tmp, CB_BATON_PREAUTH="all")
+            )
+            self.assertEqual(bad.preauth, "invalid")
+            self.assertTrue(any("CB_BATON_PREAUTH" in e for e in bad.errors))
+
+    def test_project_preauth_source_policy_positive_and_negative(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-policy-") as outer:
+            outer_path = Path(outer).resolve()
+            cwd = outer_path / "project"
+            (cwd / "src").mkdir(parents=True)
+            (cwd / "folder.py").mkdir()
+            (cwd / "docs").mkdir()
+            (cwd / "node_modules" / "pkg").mkdir(parents=True)
+            cwd_s = str(cwd)
+            app_text = "def main():\n    value = 1\n    print(value)\n"
+            app = cwd / "app.py"
+            app.write_text(app_text, encoding="utf-8")
+            (cwd / "src" / "main.ts").write_text(
+                "export const answer = 42;\n", encoding="utf-8"
+            )
+            (cwd / "docs" / "readme.md").write_text("doc\n", encoding="utf-8")
+            (cwd / "duplicate.py").write_text("x = 1\nx = 1\n", encoding="utf-8")
+            (cwd / "badutf.py").write_bytes(b"\xff\xfe\x00bad")
+            (cwd / "large_read.py").write_text(
+                "a" * (hybrid.MAX_AUTO_READ_BYTES + 1), encoding="utf-8"
+            )
+            (cwd / "large_edit.py").write_text(
+                "a" * (hybrid.MAX_AUTO_EDIT_FILE_BYTES + 1), encoding="utf-8"
+            )
+            (cwd / "near_limit.py").write_text(
+                "a" * (500 * 1024) + "\nUNIQUE\n", encoding="utf-8"
+            )
+            for name in (
+                "config.py",
+                "secrets.py",
+                "setup.py",
+                "install.ts",
+                "Dockerfile",
+                "package.json",
+                "AGENTS.md",
+                ".hidden.py",
+                "notes.json",
+                "notes.sh",
+            ):
+                (cwd / name).write_text("x\n", encoding="utf-8")
+            (cwd / "node_modules" / "pkg" / "index.js").write_text(
+                "x\n", encoding="utf-8"
+            )
+            outside = outer_path / "outside.py"
+            outside.write_text("outside\n", encoding="utf-8")
+            hardlink_base = cwd / "hardlink_base.py"
+            hardlink_base.write_text("base\n", encoding="utf-8")
+            hardlink = cwd / "hard.py"
+            has_hardlink = False
+            try:
+                os.link(hardlink_base, hardlink)
+                has_hardlink = True
+            except OSError:
+                pass
+            symlink = cwd / "link.py"
+            symlink_dir = cwd / "linkdir"
+            has_symlink = os.name != "nt"
+            if has_symlink:
+                os.symlink(app, symlink)
+                os.symlink(outer_path, symlink_dir)
+
+            def check(
+                tool: str, raw: Any, allowed: bool, reason_fragment: str = ""
+            ) -> None:
+                ok, reason = hybrid.evaluate_project_preauth(tool, raw, cwd_s)
+                self.assertEqual(ok, allowed, (tool, raw, reason))
+                if reason_fragment:
+                    self.assertIn(reason_fragment, reason, (tool, raw, reason))
+
+            # Read positive: source and original document extensions.
+            check("Read", {"file_path": str(app)}, True, "safe_read_source")
+            check("Read", {"file_path": str(cwd / "src" / "main.ts")}, True)
+            check("Read", {"file_path": str(cwd / "docs" / "readme.md")}, True, "safe_read_document")
+            check("Read", {"file_path": str(cwd / "docs" / "readme.md"), "offset": 0}, False, "unexpected_arguments")
+            check("Read", {"file_path": str(cwd / "config.py")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "secrets.py")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "setup.py")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "install.ts")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "AGENTS.md")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / ".hidden.py")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "node_modules" / "pkg" / "index.js")}, False, "hidden_or_sensitive")
+            check("Read", {"file_path": str(cwd / "notes.json")}, False, "unsupported_extension")
+            check("Read", {"file_path": str(cwd / "notes.sh")}, False, "unsupported_extension")
+            check("Read", {"file_path": str(cwd / "Dockerfile")}, False, "unsupported_extension")
+            check("Read", {"file_path": str(cwd / "large_read.py")}, False, "file_too_large")
+            check("Read", {"file_path": str(outside)}, False, "outside_cwd")
+            check("Read", {"file_path": "app.py"}, False, "path_not_absolute")
+            check("Read", {"file_path": f"{cwd_s}/src/../app.py"}, False, "path_traversal")
+            check("Read", {"file_path": str(cwd / "missing.py")}, False, "missing_path")
+            check("Read", {"file_path": str(cwd / "folder.py")}, False, "not_regular_file")
+            if has_hardlink:
+                check("Read", {"file_path": str(hardlink)}, False, "hardlink")
+            if has_symlink:
+                check("Read", {"file_path": str(symlink)}, False, "link_or_reparse_point")
+                check("Read", {"file_path": str(symlink_dir / "outside.py")}, False, "link_or_reparse_point")
+
+            # Write positive: new small source or doc only.
+            check("Write", {"file_path": str(cwd / "src" / "new.ts"), "content": "export {};\n"}, True, "new_safe_source")
+            check("Write", {"file_path": str(cwd / "new.md"), "content": "hello\n"}, True, "new_safe_document")
+            check("Write", {"file_path": str(app), "content": "overwrite"}, False, "overwrite_existing")
+            check("Write", {"file_path": str(cwd / "config.py"), "content": "x"}, False, "hidden_or_sensitive")
+            check("Write", {"file_path": str(cwd / ".hidden.py"), "content": "x"}, False, "hidden_or_sensitive")
+            check("Write", {"file_path": str(cwd / "linkdir" / "new.py"), "content": "x"}, False, "link_or_reparse_point" if has_symlink else "outside_cwd")
+            check("Write", {"file_path": str(cwd / "missing-dir" / "new.py"), "content": "x"}, False, "missing_path")
+            check("Write", {"file_path": str(cwd / "src" / "new.ts"), "content": "x" * (hybrid.MAX_AUTO_WRITE_BYTES + 1)}, False, "unsafe_write_content")
+            check("Write", {"file_path": str(cwd / "src" / "new.ts"), "content": "bad\x00text"}, False, "unsafe_write_content")
+            check("Write", {"file_path": str(cwd / "src" / "new.ts"), "content": 123}, False, "unsafe_write_content")
+            check("Write", {"file_path": str(cwd / "src" / "new.ts"), "content": "x", "mode": "append"}, False, "unexpected_arguments")
+            check("Write", {"file_path": str(cwd / "src" / "new.sh"), "content": "echo x"}, False, "unsupported_extension")
+            check("Write", {"file_path": str(outside), "content": "x"}, False, "outside_cwd")
+
+            # Edit positive and strict negative cases.
+            check("Edit", {"file_path": str(app), "old_string": "value = 1", "new_string": "value = 2"}, True, "safe_edit_source")
+            check("Edit", {"file_path": str(app), "old_string": "", "new_string": "x"}, False, "empty_edit_string")
+            check("Edit", {"file_path": str(app), "old_string": "value = 1", "new_string": ""}, False, "empty_edit_string")
+            check("Edit", {"file_path": str(app), "old_string": "missing", "new_string": "x"}, False, "edit_old_not_found")
+            check("Edit", {"file_path": str(cwd / "duplicate.py"), "old_string": "x = 1", "new_string": "x = 2"}, False, "edit_old_not_unique")
+            check("Edit", {"file_path": str(app), "old_string": app_text, "new_string": "x"}, False, "whole_file_overwrite")
+            check("Edit", {"file_path": str(app), "old_string": app_text.rstrip("\n"), "new_string": "x"}, False, "whole_file_overwrite")
+            check("Edit", {"file_path": str(app), "old_string": app_text.strip(), "new_string": "x"}, False, "whole_file_overwrite")
+            check("Edit", {"file_path": str(app), "old_string": "value = 1", "new_string": "x" * (hybrid.MAX_AUTO_EDIT_NEW_BYTES + 1)}, False, "unsafe_edit_new_string")
+            check("Edit", {"file_path": str(app), "old_string": "x" * (hybrid.MAX_AUTO_EDIT_OLD_BYTES + 1), "new_string": "x"}, False, "unsafe_edit_old_string")
+            check("Edit", {"file_path": str(app), "old_string": "value = 1", "new_string": "value = 2", "replace_all": True}, False, "unexpected_arguments")
+            check("Edit", {"file_path": str(cwd / "docs" / "readme.md"), "old_string": "doc", "new_string": "x"}, False, "unsupported_extension")
+            check("Edit", {"file_path": str(cwd / "config.py"), "old_string": "x", "new_string": "y"}, False, "hidden_or_sensitive")
+            check("Edit", {"file_path": str(cwd / ".hidden.py"), "old_string": "x", "new_string": "y"}, False, "hidden_or_sensitive")
+            check("Edit", {"file_path": str(cwd / "badutf.py"), "old_string": "a", "new_string": "b"}, False, "file_not_utf8")
+            check("Edit", {"file_path": str(cwd / "large_edit.py"), "old_string": "a", "new_string": "b"}, False, "file_too_large")
+            check("Edit", {"file_path": str(cwd / "near_limit.py"), "old_string": "UNIQUE", "new_string": "b" * (64 * 1024)}, False, "edit_result_too_large")
+            check("Edit", {"file_path": str(cwd / "missing.py"), "old_string": "a", "new_string": "b"}, False, "missing_path")
+            check("Edit", {"file_path": str(outside), "old_string": "outside", "new_string": "x"}, False, "outside_cwd")
+            if has_hardlink:
+                check("Edit", {"file_path": str(hardlink), "old_string": "base", "new_string": "x"}, False, "hardlink")
+            if has_symlink:
+                check("Edit", {"file_path": str(symlink), "old_string": "value = 1", "new_string": "x"}, False, "link_or_reparse_point")
+
+    def test_project_preauth_readonly_command_grammar(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-bash-") as outer:
+            outer_path = Path(outer).resolve()
+            cwd = outer_path / "project"
+            (cwd / "src").mkdir(parents=True)
+            (cwd / "folder.py").mkdir()
+            cwd_s = str(cwd)
+            app = cwd / "app.py"
+            app.write_text("def main():\n    print(1)\n", encoding="utf-8")
+            (cwd / "src" / "main.ts").write_text("export {};\n", encoding="utf-8")
+            (cwd / "docs").mkdir()
+            (cwd / "docs" / "readme.md").write_text("doc\n", encoding="utf-8")
+            (cwd / "config.py").write_text("x = 1\n", encoding="utf-8")
+            (cwd / "T30-test.py").write_text("x = 1\n", encoding="utf-8")
+            hard_base = cwd / "hard_base.py"
+            hard_base.write_text("x = 1\n", encoding="utf-8")
+            hard = cwd / "hard.py"
+            has_hardlink = False
+            try:
+                os.link(hard_base, hard)
+                has_hardlink = True
+            except OSError:
+                pass
+            link = cwd / "link.py"
+            link_dir = cwd / "linkdir"
+            has_symlink = os.name != "nt"
+            if has_symlink:
+                os.symlink(app, link)
+                os.symlink(outer_path, link_dir)
+            outside = outer_path / "outside.py"
+            outside.write_text("outside\n", encoding="utf-8")
+
+            def check(command: Any, allowed: bool, reason_fragment: str = "") -> None:
+                ok, reason = hybrid.evaluate_project_preauth(
+                    "Bash", {"command": command}, cwd_s
+                )
+                self.assertEqual(ok, allowed, (command, reason))
+                if reason_fragment:
+                    self.assertIn(reason_fragment, reason, (command, reason))
+
+            check(f'ls -la "{cwd_s}" && find "{cwd_s}" -maxdepth 3 -name "T30*" -o -maxdepth 2 -type f | head -80', True, "safe_readonly_command")
+            check(f'ls -la "{cwd_s}/src"', True)
+            check(f'ls -la1h "{cwd_s}" "{cwd_s}/src"', True)
+            check(f'find "{cwd_s}" -maxdepth 2 -name "*.py" -type f', True)
+            check(f'find -P "{cwd_s}" -mindepth 1 -maxdepth 3 -type f', True)
+            check(f'find "{cwd_s}" -maxdepth 2 -iname "*.TS"', True)
+            check(f'find "{cwd_s}" -maxdepth 2 -name "T30*"', True)
+            check(f'head -n 5 "{cwd_s}/app.py"', True)
+            check(f'head -5 "{cwd_s}/app.py"', True)
+            check(f'head "{cwd_s}/docs/readme.md"', True)
+            check(f'ls -la "{cwd_s}" | head -n 20', True)
+            check(f'find "{cwd_s}" -maxdepth 2 -type f | head -80', True)
+            check(f'ls -la "{cwd_s}" && head -n 2 "{cwd_s}/app.py"', True)
+
+            # Git is intentionally never auto-approved.
+            for command in (
+                "git status",
+                "git diff --stat",
+                f'git -C "{cwd_s}" status --short',
+                f'ls -la "{cwd_s}" && git status',
+            ):
+                check(command, False, "git_requires_manual_review")
+
+            for command, fragment in [
+                ("python3 -c 'print(1)'", "unsupported_command"),
+                (f'bash -c "ls {cwd_s}"', "unsupported_command"),
+                (f'cat "{cwd_s}/app.py"', "unsupported_command"),
+                (f'echo hi && ls -la "{cwd_s}"', "unsupported_command"),
+                (f'rm -rf "{cwd_s}/src"', "unsupported_command"),
+                ("npm install", "unsupported_command"),
+                ("pip install requests", "unsupported_command"),
+                ("curl https://example.com", "unsupported_command"),
+                ("eval ls", "unsupported_command"),
+                ("x=1 ls", "unsupported_command"),
+                (f'ls -la "{cwd_s}"; ls -la "{cwd_s}"', "command_metachar_rejected"),
+                (f'ls -la "{cwd_s}" || true', "command_operator_rejected"),
+                (f'ls -la "{cwd_s}" &', "command_operator_rejected"),
+                (f'ls -la "$(pwd)"', "command_metachar_rejected"),
+                (f'ls -la "{cwd_s}" > out.txt', "command_metachar_rejected"),
+                (f'ls -la "{cwd_s}" < in.txt', "command_metachar_rejected"),
+                ('ls -la `pwd`', "command_metachar_rejected"),
+                (f'ls -la "$HOME"', "command_metachar_rejected"),
+                (f'ls -la "{cwd_s}/"*', "bare_wildcard_rejected"),
+                (f'find "{cwd_s}" -maxdepth 2 -name *.py', "bare_wildcard_rejected"),
+                (f'ls -la "{cwd_s}"\nls -la "{cwd_s}"', "command_control_char"),
+                (f'ls -la "{cwd_s}" # comment', "command_metachar_rejected"),
+                (f'ls -la "{cwd_s}" &&', "invalid_command_syntax"),
+                (f'ls -R "{cwd_s}"', "ls_unsupported_option"),
+                (f'ls -L "{cwd_s}"', "ls_unsupported_option"),
+                (f'ls --color "{cwd_s}"', "ls_unsupported_option"),
+                (f'ls -la -- "{cwd_s}"', "ls_invalid_option"),
+                ("ls -la", "ls_missing_path"),
+                ("ls -la src", "path_not_absolute"),
+                (f'ls -la "{cwd_s}/../outside.py"', "path_traversal"),
+                (f'ls -la "{cwd_s}/.hidden.py"', "hidden_or_sensitive_path"),
+                (f'ls -la "{cwd_s}/config.py"', "hidden_or_sensitive_path"),
+                (f'ls -la "{outside}"', "outside_cwd"),
+                (f'find "{cwd_s}" -maxdepth 2 -name "*.py" -delete', "find_unsupported_or_dangerous_option"),
+                (f'find "{cwd_s}" -maxdepth 2 -exec cat', "find_unsupported_or_dangerous_option"),
+                (f'find -L "{cwd_s}" -maxdepth 2 -type f', "find_dereference_option"),
+                (f'find "{cwd_s}" -maxdepth 2 -follow -type f', "find_dereference_option"),
+                (f'find "{cwd_s}" -type f', "find_maxdepth_required"),
+                (f'find "{cwd_s}" -maxdepth 7 -type f', "find_depth_limit"),
+                (f'find "{cwd_s}" -maxdepth -1 -type f', "find_invalid_depth"),
+                (f'find "{cwd_s}" -maxdepth 2 -type l', "find_unsupported_type"),
+                (f'find "{cwd_s}" -maxdepth 2 -o', "find_invalid_expression"),
+                (f'find "{cwd_s}" -o -maxdepth 2', "find_invalid_expression"),
+                (f'find "{cwd_s}" -maxdepth 2 -name "../x"', "find_invalid_name_pattern"),
+                (f'find "{cwd_s}" -maxdepth 2 -name "/x"', "find_invalid_name_pattern"),
+                (f'find "{cwd_s}" -maxdepth 2 -name ".hidden"', "find_invalid_name_pattern"),
+                (f'find "{cwd_s}" -maxdepth 2 -name "*secret*"', "find_invalid_name_pattern"),
+                (f'find "{outside}" -maxdepth 2 -type f', "outside_cwd"),
+                (f'find "{cwd_s}/app.py" -maxdepth 2 -type f', "find_root_not_directory"),
+                (f'head -n 201 "{cwd_s}/app.py"', "head_line_limit"),
+                (f'head -n 0 "{cwd_s}/app.py"', "head_line_limit"),
+                (f'head -c 5 "{cwd_s}/app.py"', "head_unsupported_option"),
+                ("head", "head_missing_file"),
+                (f'head -n 5 "{cwd_s}/folder.py"', "not_regular_file"),
+                (f'head -n 5 "{cwd_s}/config.py"', "hidden_or_sensitive_path"),
+                (f'head -n 5 "{outside}"', "outside_cwd"),
+                (f'ls -la "{cwd_s}" | head -n 5 "{cwd_s}/app.py"', "head_pipe_file_not_allowed"),
+                (f'head -n 5 "{cwd_s}/app.py" | head -n 2', "command_pipeline_not_allowed"),
+                (f'ls -la "{cwd_s}" | cat', "command_pipeline_not_allowed"),
+                (f'ls -la "{cwd_s}" | head | head', "command_pipeline_not_allowed"),
+                (f'ls -la "{cwd_s}/linkdir"', "link_or_reparse_point" if has_symlink else "outside_cwd"),
+            ]:
+                check(command, False, fragment)
+
+            if has_symlink:
+                check(f'ls -la "{cwd_s}/link.py"', False, "link_or_reparse_point")
+                check(f'find "{cwd_s}/linkdir" -maxdepth 2 -type f', False, "link_or_reparse_point")
+                check(f'head -n 5 "{cwd_s}/link.py"', False, "link_or_reparse_point")
+            if has_hardlink:
+                check(f'ls -la "{cwd_s}/hard.py"', False, "hardlink")
+                check(f'head -n 5 "{cwd_s}/hard.py"', False, "hardlink")
+
+            ok, reason = hybrid.evaluate_project_preauth(
+                "Bash", {"command": f'ls -la "{cwd_s}"', "timeout": 5}, cwd_s
+            )
+            self.assertFalse(ok)
+            self.assertIn("unexpected_arguments", reason)
+            real_command = (
+                f'ls -la "{cwd_s}" && find "{cwd_s}" '
+                "-maxdepth 2 -type f | head -80"
+            )
+            ok, reason = hybrid.evaluate_project_preauth(
+                "Bash",
+                {
+                    "command": real_command,
+                    "description": "列出 sandbox-project 目录并查找两层内文件",
+                },
+                cwd_s,
+            )
+            self.assertTrue(ok, reason)
+            self.assertEqual(reason, "safe_readonly_command")
+            # Description is never parsed as part of the command.
+            ok, reason = hybrid.evaluate_project_preauth(
+                "Bash",
+                {
+                    "command": real_command,
+                    "description": "list files; $(id) `ignored` > not-executed",
+                },
+                cwd_s,
+            )
+            self.assertTrue(ok, reason)
+            ok, reason = hybrid.evaluate_project_preauth(
+                "Bash",
+                {"command": real_command, "description": "x" * 512},
+                cwd_s,
+            )
+            self.assertTrue(ok, reason)
+            for description, fragment in [
+                ("", "invalid_bash_description"),
+                ("   ", "invalid_bash_description"),
+                (None, "invalid_bash_description"),
+                (123, "invalid_bash_description"),
+                (True, "invalid_bash_description"),
+                (["x"], "invalid_bash_description"),
+                ({"x": "y"}, "invalid_bash_description"),
+                ("line\nbreak", "unsafe_bash_description"),
+                ("tab\tchar", "unsafe_bash_description"),
+                ("nul\x00char", "unsafe_bash_description"),
+                ("\u202e反向", "unsafe_bash_description"),
+                ("x" * 513, "bash_description_too_long"),
+            ]:
+                ok, reason = hybrid.evaluate_project_preauth(
+                    "Bash",
+                    {"command": real_command, "description": description},
+                    cwd_s,
+                )
+                self.assertFalse(ok, (description, reason))
+                self.assertIn(fragment, reason, (description, reason))
+            for extra in (
+                {"timeout": 5},
+                {"cwd": str(outer_path)},
+                {"env": {"A": "B"}},
+                {"shell": True},
+            ):
+                ok, reason = hybrid.evaluate_project_preauth(
+                    "Bash",
+                    {"command": real_command, "description": "safe", **extra},
+                    cwd_s,
+                )
+                self.assertFalse(ok, (extra, reason))
+                self.assertIn("unexpected_arguments", reason)
+            ok, reason = hybrid.evaluate_project_preauth(
+                "Bash",
+                {"description": "missing command"},
+                cwd_s,
+            )
+            self.assertFalse(ok)
+            self.assertIn("unexpected_arguments", reason)
+            ok, reason = hybrid.evaluate_project_preauth(
+                "Bash",
+                {"command": "git status", "description": "keep manual"},
+                cwd_s,
+            )
+            self.assertFalse(ok)
+            self.assertIn("git_requires_manual_review", reason)
+            ok, reason = hybrid.evaluate_project_preauth(
+                "Bash", {"command": "ls " + ("a" * 5000)}, cwd_s
+            )
+            self.assertFalse(ok)
+            self.assertIn("command_too_long", reason)
+
+    def test_request_consistency_and_tool_name_rules(self) -> None:
+        raw = {"file_path": "/tmp/a.py"}
+        self.assertEqual(
+            hybrid.check_request_consistency("Read", raw, None),
+            (True, "consistent"),
+        )
+        stored_ok = {
+            "_metaToolName": "Read",
+            "rawInput": {"file_path": "/tmp/a.py"},
+        }
+        self.assertEqual(
+            hybrid.check_request_consistency("Read", raw, stored_ok),
+            (True, "consistent"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency(
+                "Write", raw, {"_metaToolName": "Read", "rawInput": raw}
+            ),
+            (False, "tool_name_mismatch"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency(
+                "Read", raw, {"rawInput": {"file_path": "/tmp/b.py"}}
+            ),
+            (False, "raw_input_mismatch"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency(
+                "Read",
+                {"file_path": "/tmp/a.py", "offset": 1},
+                {"rawInput": {"file_path": "/tmp/a.py", "offset": True}},
+            ),
+            (False, "raw_input_mismatch"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency(
+                "Read", raw, {"_rawInputTooLarge": True}
+            ),
+            (False, "raw_input_truncated"),
+        )
+        bash_raw = {"command": "ls -la /tmp", "description": "list /tmp"}
+        self.assertEqual(
+            hybrid.check_request_consistency(
+                "Bash", bash_raw, {"rawInput": dict(bash_raw)}
+            ),
+            (True, "consistent"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency(
+                "Bash",
+                bash_raw,
+                {"rawInput": {"command": "ls -la /tmp", "description": "other"}},
+            ),
+            (False, "raw_input_mismatch"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency(None, raw, None),
+            (False, "tool_name_missing"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency("Read", None, None),
+            (False, "raw_input_missing"),
+        )
+        self.assertEqual(
+            hybrid.check_request_consistency("Read", "x", None),
+            (False, "raw_input_missing"),
+        )
+        self.assertIsNone(
+            hybrid.request_tool_name(
+                {"codebuddy.ai/toolName": "Read"},
+                {"_meta": {"codebuddy.ai/toolName": 123}},
+            )
+        )
+        self.assertIsNone(
+            hybrid.request_tool_name(
+                {"codebuddy.ai/toolName": "Read"},
+                {"_meta": {"codebuddy.ai/toolName": ""}},
+            )
+        )
+        self.assertEqual(
+            hybrid.request_tool_name(
+                {"codebuddy.ai/toolName": "Read"},
+                {"_meta": {"codebuddy.ai/toolName": "Read"}},
+            ),
+            "Read",
+        )
+
+    def _project_client(
+        self,
+        control: Path,
+        *,
+        tool: str,
+        raw_input: dict[str, Any],
+        preauth: str = "project",
+        approval: str = "hybrid",
+        channel: str | None = "client",
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[McpClient, dict[str, Path]]:
+        env = {
+            "CB_BATON_PREAUTH": preauth,
+            "CB_MOCK_PERMISSION_TOOL": tool,
+            "CB_MOCK_PERMISSION_RAW_INPUT": json.dumps(raw_input),
+        }
+        if channel is not None:
+            env["CB_BATON_APPROVAL_CHANNEL"] = channel
+        if extra_env:
+            env.update(extra_env)
+        return dialog_client(
+            control,
+            approval=approval,
+            mode="deny",
+            timeout="5",
+            extra_env=env,
+        )
+
+    def test_project_preauth_e2e_auto_allow_and_health(self) -> None:
+        # Read source, new Write source, Edit source and safe Bash combo are
+        # auto-approved once each with no elicitation and no native dialog.
+        cases: list[tuple[str, dict[str, Any], bool, str]] = [
+            (
+                "Read",
+                {"file_path": "{cwd}/app.py"},
+                True,
+                "preauth_project:safe_read_source",
+            ),
+            (
+                "Write",
+                {"file_path": "{cwd}/new_src.py", "content": "x = 1\n"},
+                False,
+                "preauth_project:new_safe_source",
+            ),
+            (
+                "Edit",
+                {
+                    "file_path": "{cwd}/edit_me.py",
+                    "old_string": "value = 1",
+                    "new_string": "value = 2",
+                },
+                True,
+                "preauth_project:safe_edit_source",
+            ),
+            (
+                "Bash",
+                {
+                    "command": 'ls -la "{cwd}" && find "{cwd}" -maxdepth 3 -name "T30*" -o -maxdepth 2 -type f | head -80'
+                },
+                False,
+                "preauth_project:safe_readonly_command",
+            ),
+        ]
+        for index, (tool, raw_input, create_edit_file, expected_reason) in enumerate(cases):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory(
+                prefix=f"cb-baton-preauth-e2e-{index}-"
+            ) as control:
+                client, files = self._project_client(
+                    Path(control), tool=tool, raw_input=raw_input
+                )
+                try:
+                    client.initialize({"elicitation": {"form": {}}})
+                    (client.project / "app.py").write_text(
+                        "def main():\n    print(1)\n", encoding="utf-8"
+                    )
+                    if create_edit_file:
+                        (client.project / "edit_me.py").write_text(
+                            "value = 1\nother = 3\n", encoding="utf-8"
+                        )
+                    payload, err = client.call_tool(
+                        "cb_dispatch",
+                        {
+                            "task": "[permission-custom] project preauth",
+                            "wait_timeout_s": 5,
+                        },
+                    )
+                    self.assertFalse(err, payload)
+                    self.assertEqual(payload["state"], "completed", payload)
+                    self.assertEqual(
+                        payload["approval"]["decision"], "auto_allow_once", payload
+                    )
+                    self.assertEqual(
+                        payload["approval"]["reason"], expected_reason, payload
+                    )
+                    self.assertEqual(payload["approval"]["option_id"], "allow-once")
+                    self.assertEqual(client.elicitation_requests, [])
+                    self.assertEqual(dialog_captures(files["capture"]), [])
+                    health, _ = client.call_tool("cb_health", {"probe": False})
+                    approval = health["approval"]
+                    self.assertEqual(approval["preauth"]["setting"], "project")
+                    self.assertTrue(approval["preauth"]["enabled"])
+                    self.assertTrue(approval["preauth"]["strict_request_match"])
+                    self.assertTrue(approval["preauth"]["auto_allow_source_read"])
+                    self.assertTrue(approval["preauth"]["auto_allow_new_small_source_write"])
+                    self.assertTrue(approval["preauth"]["auto_allow_unique_source_edit"])
+                    self.assertTrue(approval["preauth"]["auto_allow_readonly_ls_find_head"])
+                    self.assertFalse(approval["preauth"]["auto_allow_git_status_diff"])
+                    self.assertEqual(approval["preauth"]["git_status_diff"], "manual_only")
+                    self.assertIn(".py", approval["preauth"]["allowed_read_extensions"])
+                    self.assertEqual(approval["preauth"]["readonly_commands"], ["ls", "find", "head"])
+                    self.assertTrue(approval["policy"]["project_preauth"])
+                    self.assertTrue(approval["policy"]["auto_allow_source_read"])
+                    self.assertFalse(approval["policy"]["git_auto_allow"])
+                    self.assertIn(".ts", approval["policy"]["allowed_source_extensions"])
+                    self.assertEqual(approval["channel"], "client")
+                    self.assertFalse(approval["native_dialog_allowed"])
+                finally:
+                    client.close()
+
+    def test_project_preauth_default_off_and_mode_channel_gating(self) -> None:
+        # Default off: a .py Read is NOT auto-approved; it uses the client form.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-off-") as control:
+            client, files = self._project_client(
+                Path(control),
+                tool="Read",
+                raw_input={"file_path": "{cwd}/app.py"},
+                preauth="off",
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "app.py").write_text("print(1)\n", encoding="utf-8")
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] default off", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(payload["approval"]["reason"], "user_allowed_once")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                self.assertEqual(dialog_captures(files["capture"]), [])
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertFalse(health["approval"]["preauth"]["enabled"])
+                self.assertEqual(health["approval"]["preauth"]["setting"], "off")
+                self.assertFalse(health["approval"]["policy"]["project_preauth"])
+            finally:
+                client.close()
+
+        # native mode + client channel + project: preauth must stay disabled.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-native-") as control:
+            client, files = self._project_client(
+                Path(control),
+                tool="Read",
+                raw_input={"file_path": "{cwd}/app.py"},
+                approval="native",
+                channel="client",
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "app.py").write_text("print(1)\n", encoding="utf-8")
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] native gating", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(payload["approval"]["reason"], "user_allowed_once")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertFalse(health["approval"]["preauth"]["enabled"])
+                self.assertFalse(health["approval"]["policy"]["project_preauth"])
+            finally:
+                client.close()
+
+        # hybrid + auto channel + project: also must stay disabled (client required).
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-auto-") as control:
+            client, files = self._project_client(
+                Path(control),
+                tool="Read",
+                raw_input={"file_path": "{cwd}/app.py"},
+                channel=None,
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "app.py").write_text("print(1)\n", encoding="utf-8")
+                client.elicitation_handler = lambda request: {
+                    "action": "accept",
+                    "content": {"allow_once": True},
+                }
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] auto gating", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed")
+                self.assertEqual(payload["approval"]["decision"], "allow_once")
+                self.assertEqual(payload["approval"]["reason"], "user_allowed_once")
+                self.assertEqual(len(client.elicitation_requests), 1)
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertFalse(health["approval"]["preauth"]["enabled"])
+                self.assertEqual(health["approval"]["channel"], "auto")
+            finally:
+                client.close()
+
+    def test_project_preauth_manual_fallback_and_strict_matching(self) -> None:
+        # Unsafe commands and mismatched meta/stored input must still go to the
+        # client form, never auto-allow and never call native dialog.
+        cases: list[tuple[str, dict[str, Any], dict[str, str]]] = [
+            (
+                "Read",
+                {"file_path": "{cwd}/config.py"},
+                {},
+            ),
+            (
+                "Bash",
+                {"command": 'ls -la "{cwd}" && git status'},
+                {},
+            ),
+            (
+                "Bash",
+                {"command": 'ls -la "{cwd}"; rm -rf "{cwd}/src"'},
+                {},
+            ),
+            (
+                "Read",
+                {"file_path": "{cwd}/app.py"},
+                {"CB_MOCK_PERMISSION_CONFLICT_TOOL": "Write"},
+            ),
+            (
+                "Read",
+                {"file_path": "{cwd}/app.py"},
+                {
+                    "CB_MOCK_PERMISSION_STORED_RAW_INPUT": json.dumps(
+                        {"file_path": "{cwd}/other.py"}
+                    )
+                },
+            ),
+            (
+                "Read",
+                {"file_path": "{cwd}/app.py"},
+                {"CB_MOCK_PERMISSION_STORED_TOOL": "Write"},
+            ),
+        ]
+        for index, (tool, raw_input, extra_env) in enumerate(cases):
+            with self.subTest(case=index), tempfile.TemporaryDirectory(
+                prefix=f"cb-baton-preauth-manual-{index}-"
+            ) as control:
+                client, files = self._project_client(
+                    Path(control),
+                    tool=tool,
+                    raw_input=raw_input,
+                    extra_env=extra_env,
+                )
+                try:
+                    client.initialize({"elicitation": {"form": {}}})
+                    (client.project / "app.py").write_text(
+                        "print(1)\n", encoding="utf-8"
+                    )
+                    (client.project / "config.py").write_text(
+                        "x = 1\n", encoding="utf-8"
+                    )
+                    (client.project / "src").mkdir()
+                    client.elicitation_handler = lambda request: {
+                        "action": "accept",
+                        "content": {"allow_once": True},
+                    }
+                    payload, err = client.call_tool(
+                        "cb_dispatch",
+                        {
+                            "task": "[permission-custom] manual required",
+                            "wait_timeout_s": 5,
+                        },
+                    )
+                    self.assertFalse(err, payload)
+                    self.assertEqual(payload["state"], "completed", payload)
+                    self.assertEqual(
+                        payload["approval"]["decision"], "allow_once", payload
+                    )
+                    self.assertEqual(
+                        payload["approval"]["reason"], "user_allowed_once", payload
+                    )
+                    self.assertEqual(len(client.elicitation_requests), 1)
+                    self.assertEqual(dialog_captures(files["capture"]), [])
+                finally:
+                    client.close()
+
+        # Multiple allow_once options: fail closed, no auto, no form/dialog.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-ambig-") as control:
+            client, files = self._project_client(
+                Path(control),
+                tool="Read",
+                raw_input={"file_path": "{cwd}/app.py"},
+                extra_env={"CB_MOCK_PERMISSION_AMBIGUOUS": "1"},
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "app.py").write_text(
+                    "print(1)\n", encoding="utf-8"
+                )
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] ambiguous", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "failed")
+                self.assertEqual(payload["error"]["code"], "approval_required")
+                self.assertEqual(payload["approval"]["decision"], "reject")
+                self.assertIn("ambiguous_options", payload["approval"]["reason"])
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+            finally:
+                client.close()
+
+    def test_project_preauth_bash_description_real_format_and_malicious_fields(
+        self,
+    ) -> None:
+        real_command = (
+            'ls -la "{cwd}" && find "{cwd}" -maxdepth 2 -type f | head -80'
+        )
+        real_description = "列出 sandbox-project 目录并查找两层内文件"
+        # Actual CLI 2.191.3 rawInput shape: command + description.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-desc-real-") as control:
+            client, files = self._project_client(
+                Path(control),
+                tool="Bash",
+                raw_input={
+                    "command": real_command,
+                    "description": real_description,
+                },
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "app.py").write_text(
+                    "print(1)\n", encoding="utf-8"
+                )
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {
+                        "task": "[permission-custom] real bash description",
+                        "wait_timeout_s": 5,
+                    },
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "completed", payload)
+                self.assertEqual(
+                    payload["approval"]["decision"], "auto_allow_once", payload
+                )
+                self.assertEqual(
+                    payload["approval"]["reason"],
+                    "preauth_project:safe_readonly_command",
+                    payload,
+                )
+                self.assertEqual(payload["approval"]["option_id"], "allow-once")
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
+                health, _ = client.call_tool("cb_health", {"probe": False})
+                self.assertEqual(
+                    health["approval"]["preauth"]["max_bash_description_chars"],
+                    512,
+                )
+            finally:
+                client.close()
+
+        # Malicious/malformed description and extra fields must continue to
+        # human confirmation through the client form, never auto-allow.
+        manual_cases: list[tuple[str, dict[str, Any], dict[str, str]]] = [
+            (
+                "extra_timeout",
+                {
+                    "command": real_command,
+                    "description": real_description,
+                    "timeout": 5000,
+                },
+                {},
+            ),
+            (
+                "extra_cwd",
+                {
+                    "command": real_command,
+                    "description": real_description,
+                    "cwd": "/tmp",
+                },
+                {},
+            ),
+            (
+                "description_control",
+                {"command": real_command, "description": "bad\nline"},
+                {},
+            ),
+            (
+                "description_non_string",
+                {"command": real_command, "description": 123},
+                {},
+            ),
+            (
+                "description_too_long",
+                {"command": real_command, "description": "x" * 513},
+                {},
+            ),
+            (
+                "stored_description_mismatch",
+                {"command": real_command, "description": real_description},
+                {
+                    "CB_MOCK_PERMISSION_STORED_RAW_INPUT": json.dumps(
+                        {
+                            "command": real_command,
+                            "description": "different stored description",
+                        }
+                    )
+                },
+            ),
+        ]
+        for name, raw_input, extra_env in manual_cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(
+                prefix=f"cb-baton-preauth-desc-{name}-"
+            ) as control:
+                client, files = self._project_client(
+                    Path(control),
+                    tool="Bash",
+                    raw_input=raw_input,
+                    extra_env=extra_env,
+                )
+                try:
+                    client.initialize({"elicitation": {"form": {}}})
+                    client.elicitation_handler = lambda request: {
+                        "action": "accept",
+                        "content": {"allow_once": True},
+                    }
+                    payload, err = client.call_tool(
+                        "cb_dispatch",
+                        {
+                            "task": "[permission-custom] manual description",
+                            "wait_timeout_s": 5,
+                        },
+                    )
+                    self.assertFalse(err, payload)
+                    self.assertEqual(payload["state"], "completed", payload)
+                    self.assertEqual(
+                        payload["approval"]["decision"], "allow_once", payload
+                    )
+                    self.assertEqual(
+                        payload["approval"]["reason"], "user_allowed_once", payload
+                    )
+                    self.assertEqual(len(client.elicitation_requests), 1)
+                    self.assertEqual(dialog_captures(files["capture"]), [])
+                finally:
+                    client.close()
+
+        # Wrong session: fail closed, never auto.
+        with tempfile.TemporaryDirectory(prefix="cb-baton-preauth-session-") as control:
+            client, files = self._project_client(
+                Path(control),
+                tool="Read",
+                raw_input={"file_path": "{cwd}/app.py"},
+                extra_env={"CB_MOCK_PERMISSION_WRONG_SESSION": "1"},
+            )
+            try:
+                client.initialize({"elicitation": {"form": {}}})
+                (client.project / "app.py").write_text(
+                    "print(1)\n", encoding="utf-8"
+                )
+                payload, err = client.call_tool(
+                    "cb_dispatch",
+                    {"task": "[permission-custom] wrong session", "wait_timeout_s": 5},
+                )
+                self.assertFalse(err, payload)
+                self.assertEqual(payload["state"], "failed")
+                self.assertEqual(payload["error"]["code"], "approval_required")
+                self.assertEqual(payload["approval"]["decision"], "cancelled")
+                self.assertIn("session_mismatch", payload["approval"]["reason"])
+                self.assertEqual(client.elicitation_requests, [])
+                self.assertEqual(dialog_captures(files["capture"]), [])
             finally:
                 client.close()
 

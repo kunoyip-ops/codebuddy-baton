@@ -25,6 +25,7 @@
 | 项 | 默认值 |
 |---|---|
 | 审批模式 `CB_BATON_APPROVAL` | `native`（本机原生对话框；仅明确点击“仅允许一次”才放行）；可选 `reject`（全部拒绝）或 `hybrid`（仅自动放行 cwd 内安全的 txt/md/rst 读取与新建小文本写入，其余转人工） |
+| 审批渠道 `CB_BATON_APPROVAL_CHANNEL` | `auto`（默认旧行为）或 `client`（hybrid/native 的人工确认只走关联活跃 `cb_dispatch`/`cb_wait` 的 MCP form elicitation，不调用系统弹窗；异步审批有界等待该 run 的 `cb_wait` 接管，无能力/拒绝/超时/取消/过期 fail closed） |
 | 默认模型 | `deepseek-v4.1-flash`（服务内置默认；默认**不写** `CB_BATON_MODEL`，不锁定，可按任务切换） |
 | workspace home `CB_BATON_WORKSPACE_HOME` | `<data-dir>/workspaces`，安装时自动创建 |
 | `CB_BATON_APPROVAL_TIMEOUT_S` | `120` |
@@ -130,6 +131,7 @@ python3.11 scripts/install.py install \
 | `--source DIR` | 本地发布包/源码目录，默认是本安装器所在发布包的根目录 |
 | `--model MODEL` | 模型选择，缺省 `deepseek-v4.1-flash`（默认**不写** `CB_BATON_MODEL`，不锁定）；传非默认值会写入 `CB_BATON_MODEL` 强制锁定 |
 | `--approval MODE` | `native`、`reject` 或 `hybrid`，缺省 `native` |
+| `--approval-channel CHANNEL` | `auto` 或 `client`，缺省 `auto`（也可用环境变量 `CB_BATON_APPROVAL_CHANNEL`，命令行优先） |
 | `--install-cli` | **明确同意**在未检测到 CLI 时由安装器执行官方 npm 安装 |
 | `--no-install-cli` | 不执行、也不询问 npm 安装 |
 | `--codex` / `--no-codex` | 注册 Codex MCP（install 默认） / 完全不修改 Codex 配置 |
@@ -142,7 +144,7 @@ python3.11 scripts/install.py install \
 - 原 Codex 配置不是合法 TOML、是符号链接、或同名 server 使用了无法安全改写的非标准表格式（例如内联表）时，会拒绝修改，原文件保持不变。
 - 重复执行 `install` 是幂等的：如果最终注册内容完全一致，不改写配置、不生成新备份。
 - 模型锁定：不传 `--model`（或显式传 `deepseek-v4.1-flash`）时，受管 env 中不包含 `CB_BATON_MODEL`，使用服务内置默认、可按任务切换；传非默认模型时写入 `CB_BATON_MODEL`。重新安装为默认值会移除之前的锁定（配置有变化时先备份）。
-- 审批模式：`--approval` 显式指定 `native`、`reject` 或 `hybrid`（也可通过环境变量 `CB_BATON_APPROVAL` 提供，命令行优先）；缺省 `native`。`hybrid` 只自动放行低风险文档读写，其余请求仍需人工确认。
+- 审批模式：`--approval` 显式指定 `native`、`reject` 或 `hybrid`（也可通过环境变量 `CB_BATON_APPROVAL` 提供，命令行优先）；缺省 `native`。`hybrid` 只自动放行低风险文档读写，其余请求仍需人工确认。`--approval-channel client`（或环境变量 `CB_BATON_APPROVAL_CHANNEL=client`）会让 `hybrid`/`native` 的人工确认只走 MCP client form elicitation、绝不调用系统弹窗。
 - 未检测到 CLI 且没有明确同意安装时，安装仍可完成（退出码 0），但会给出提示；此时配置中不写 `CB_BATON_CLI`，自检会把 CLI 标为未通过。
 
 `--install-cli`、交互式同意与登录说明见第 4 节。
@@ -170,7 +172,7 @@ py -3 scripts\install.py update
 - 已有安装位置、`bin-dir`、`data-dir`、`workspace-home`、Codex 配置路径都从现有 `meta.json` 读取，**update 不迁移位置**；需要换位置请先 `uninstall` 再 `install`。用 `--install-dir` 可以指定要更新哪一个安装。
 - 更新前完整备份旧安装目录到 `<data-dir>/backups/install-<旧版本>-<时间戳>/`；替换后再次写入启动器并幂等刷新 Codex 注册（如内容有变化，配置备份规则同上）。
 - 模型选择：`update` 不带 `--model` 时沿用 `meta.json` 中已有的选择（若是非默认模型则继续保持 `CB_BATON_MODEL` 锁定）。`update --model deepseek-v4.1-flash` 解除锁定（从受管 env 移除 `CB_BATON_MODEL`，改配置前备份）；`update --model <非默认模型>` 写入/更新强制锁定。旧版安装器写入的默认 `CB_BATON_MODEL="deepseek-v4.1-flash"` 会被新安装器识别为过期注册，并在本次更新中移除（改配置前备份）。
-- 审批模式：`update` 不带 `--approval` 时沿用 `meta.json` 记录的模式，因此已有 `hybrid` 会被保留；若现有 Codex 注册中的模式更严格，则采用更严格者（保护强度 `reject` > `native` > `hybrid`），不会在更新时静默降低审批保护。显式传入 `--approval` 才覆盖。
+- 审批模式：`update` 不带 `--approval` 时沿用 `meta.json` 记录的模式，因此已有 `hybrid` 会被保留；若现有 Codex 注册中的模式更严格，则采用更严格者（保护强度 `reject` > `native` > `hybrid`），不会在更新时静默降低审批保护。显式传入 `--approval` 才覆盖。审批渠道 `update` 不带 `--approval-channel` 时保留现有 Codex 注册中的 `CB_BATON_APPROVAL_CHANNEL`（包括手动写入的 `client`）或 `meta.json` 中的 `approval_channel`，不会静默清回 `auto`。
 - 文件、设置、注册完全一致时是真正的 no-op（`changed: false`，不生成备份、不改写配置）。
 - 允许同版本重装（文件或设置变化时）；默认拒绝降级，确认降级加 `--allow-downgrade`。
 - 新发布包内可以带新的 `cb_baton/`、`bin/`。更新不会删除数据目录与 workspace home。
@@ -291,6 +293,7 @@ tool_timeout_sec = 3600
 [mcp_servers.codebuddy-baton.env]
 CB_BATON_INSTALL_DIR = "/absolute/path/to/install"
 CB_BATON_APPROVAL = "native"
+CB_BATON_APPROVAL_CHANNEL = "client"
 CB_BATON_APPROVAL_TIMEOUT_S = "120"
 CB_BATON_WORKSPACE_HOME = "/absolute/path/to/data/workspaces"
 # 默认模型 deepseek-v4.1-flash 不写 CB_BATON_MODEL；仅非默认 --model 时才在此写入锁定值。
@@ -305,7 +308,7 @@ CB_BATON_CLI = "/absolute/path/to/standalone/codebuddy"
 - `command` 是安装时使用的 Python 解释器绝对路径，`args[0]` 是安装目录内的入口脚本；`cwd` 是安装目录。
 - `CB_BATON_INSTALL_DIR` 兼作“本安装器管理”的标记，路径变化时据此识别旧注册；它不被运行时配置读取。
 - 默认模型 `deepseek-v4.1-flash` 不会出现在 env 中：使用服务内置默认，**不锁定**，任务可按需切换 `model`。只有 `--model` 选择非默认模型时才写 `CB_BATON_MODEL = "<非默认模型>"`；服务将该变量视为**强制锁定**，会覆盖任务级 `model` 选择。重新安装/更新为默认值会移除这一行。
-- `CB_BATON_APPROVAL` 为 `native`、`reject` 或 `hybrid`；安装器默认写 `native`。`update` 不带 `--approval` 时保留已有模式并取记录与现有注册中更严格者，不降低审批保护。
+- `CB_BATON_APPROVAL` 为 `native`、`reject` 或 `hybrid`；安装器默认写 `native`。`update` 不带 `--approval` 时保留已有模式并取记录与现有注册中更严格者，不降低审批保护。`CB_BATON_APPROVAL_CHANNEL` 可选 `auto`/`client`，非 `auto` 时写入注册，`update` 保留已有渠道设置。
 - `CB_BATON_ROOTS` 不自动设置：运行时支持只配置 `CB_BATON_WORKSPACE_HOME`，或由用户自行配置静态白名单。不要把 workspace home 与 `CB_BATON_ROOTS` 设为重叠路径。
 - 幂等编辑方式：只删除/替换 `[mcp_servers.codebuddy-baton]` 与 `[mcp_servers.codebuddy-baton.env]` 两个表节（以及标记块）；其他 MCP server（包括 `codebuddy-baton-mock`）、顶层配置、注释、多行字符串全部保留。表头扫描会跳过字符串内部，避免误改其中看起来像表头的文本。结果会再用 TOML 解析校验一次。
 - 配置写入使用文件锁 + 同目录临时文件 `os.replace` 原子替换，尽量降低与用户或其他工具并发编辑的冲突。
@@ -328,6 +331,7 @@ CB_BATON_CLI = "/absolute/path/to/standalone/codebuddy"
 | `CODEX_HOME` | 未显式指定时，Codex 配置默认为 `$CODEX_HOME/config.toml` |
 | `CB_BATON_PYTHON` | 入口 shell/PowerShell 脚本强制使用的 Python 解释器路径 |
 | `CB_BATON_APPROVAL` | 安装时写入注册的审批模式（默认 `native`；`--approval` 优先；`update` 保留已有模式且不降低保护） |
+| `CB_BATON_APPROVAL_CHANNEL` | 可选 `auto`/`client`；非 `auto` 时写入注册；`update` 保留已有（含手动写入）的渠道设置 |
 | `CB_BATON_MODEL` | 强制锁定变量：安装器仅在 `--model` 为**非默认**模型时写入；默认 `deepseek-v4.1-flash` 时留空，由服务内置默认生效并允许按任务切换。未设置时服务使用内置默认 `deepseek-v4.1-flash` |
 
 `update` 和 `uninstall` 优先使用安装记录 `meta.json` 里的路径（`uninstall` 后 meta 不存在时回退到选项/环境变量/默认值）；`update` 不接受与记录不一致的目录覆盖。`doctor` 有安装记录时以记录为准，`--install-dir` 可指定要检查的安装位置，`--cli` 可作为诊断用的额外 CLI 候选。
@@ -346,13 +350,13 @@ CB_BATON_CLI = "/absolute/path/to/standalone/codebuddy"
 {"command": "install", "ok": false, "error": "..."}
 ```
 
-成功时 `install` / `update` 结果包含：`ok`、`changed`、`version`、`install_dir`、`bin_dir`、`data_dir`、`workspace_home`、`codex_config`、`codex`（`action`/`changed`/`backup`/`config_path`）、`cli`（`found`/`path`/`version`/`installed_now`）、`install_backup`、`wrapper`、`defaults`（`model`/`approval`）、`model_lock`、`warnings`、`login`（`auth_verified: false`）与 `self_check`。`update` 另有 `previous_version`。
+成功时 `install` / `update` 结果包含：`ok`、`changed`、`version`、`install_dir`、`bin_dir`、`data_dir`、`workspace_home`、`codex_config`、`codex`（`action`/`changed`/`backup`/`config_path`）、`cli`（`found`/`path`/`version`/`installed_now`）、`install_backup`、`wrapper`、`defaults`（`model`/`approval`）、`approval_channel`、`model_lock`、`warnings`、`login`（`auth_verified: false`）与 `self_check`。`update` 另有 `previous_version`。
 
 `model_lock` 形如 `{"default": "deepseek-v4.1-flash", "selected": "<选择/沿用的模型>", "locked": true|false}`：`locked=true` 表示注册里写了 `CB_BATON_MODEL`（强制锁定，任务级 model 切换会被覆盖）；默认模型时 `locked=false`，受管 env 中没有 `CB_BATON_MODEL`。
 
 `uninstall --json` 包含 `removed_files`、`removed_wrapper`、`codex`、`retained`（`data_dir`/`workspace_home`）、`backups`、`conflicts`、`warnings`、`notes`。
 
-`meta.json` 记录（供 `update`/`uninstall`/`doctor` 与人工排障使用）：`schema`、`name`、`version`、`installed_at`、`updated_at`、`previous_version`（如适用）、`install_dir`、`bin_dir`、`data_dir`、`workspace_home`、`codex_config`、`codex_registered`、`python`、`python_version`、`cli_path`、`cli_version`、`model`、`approval`、`entry`、`files`（相对路径 → `{sha256, size}`）与 `wrapper`（`path`/`sha256`）。
+`meta.json` 记录（供 `update`/`uninstall`/`doctor` 与人工排障使用）：`schema`、`name`、`version`、`installed_at`、`updated_at`、`previous_version`（如适用）、`install_dir`、`bin_dir`、`data_dir`、`workspace_home`、`codex_config`、`codex_registered`、`python`、`python_version`、`cli_path`、`cli_version`、`model`、`approval`、`approval_channel`、`entry`、`files`（相对路径 → `{sha256, size}`）与 `wrapper`（`path`/`sha256`）。
 
 ## 8. 安全边界
 
@@ -370,7 +374,7 @@ CB_BATON_CLI = "/absolute/path/to/standalone/codebuddy"
 python3.11 -B -m unittest discover -s tests -p "test_install.py" -v
 ```
 
-覆盖：带空格/中文路径的首次安装、幂等重装、更新注册与备份、多行字符串误判防护、非法 TOML 拒绝、同名 server/安装目录/启动器冲突与 `--force` 备份、卸载保留数据与幂等卸载、修改文件/注册冲突保护、CLI 从 PATH 探测与 IDE 启动器拒绝、非交互不自动 npm、`--install-cli` 明确同意、缺少 npm 的失败处理、交互式同意（y/n/默认否）、`update` 从新本地发布包运行/no-op/远程地址拒绝/无安装拒绝/降级保护、`doctor` 完整性/CLI/配置漂移检查、入口脚本转发，模型锁定行为（默认值不写 `CB_BATON_MODEL`、非默认值写入锁定、`install`/`update` 重置默认值解锁并备份配置、旧版安装器写入的默认锁定被更新移除、`doctor`/`model_lock` 状态报告），以及审批模式行为（支持 `hybrid`、`update` 保留 `hybrid` 且不降低审批保护）。Windows 上的 PowerShell 入口测试会在 Windows CI 实际执行。
+覆盖：带空格/中文路径的首次安装、幂等重装、更新注册与备份、多行字符串误判防护、非法 TOML 拒绝、同名 server/安装目录/启动器冲突与 `--force` 备份、卸载保留数据与幂等卸载、修改文件/注册冲突保护、CLI 从 PATH 探测与 IDE 启动器拒绝、非交互不自动 npm、`--install-cli` 明确同意、缺少 npm 的失败处理、交互式同意（y/n/默认否）、`update` 从新本地发布包运行/no-op/远程地址拒绝/无安装拒绝/降级保护、`doctor` 完整性/CLI/配置漂移检查、入口脚本转发，模型锁定行为（默认值不写 `CB_BATON_MODEL`、非默认值写入锁定、`install`/`update` 重置默认值解锁并备份配置、旧版安装器写入的默认锁定被更新移除、`doctor`/`model_lock` 状态报告），以及审批模式/渠道行为（支持 `hybrid`、`update` 保留 `hybrid` 且不降低审批保护、更新保留手动写入的 `CB_BATON_APPROVAL_CHANNEL=client`）。Windows 上的 PowerShell 入口测试会在 Windows CI 实际执行。
 
 ## 10. 常见问题
 
