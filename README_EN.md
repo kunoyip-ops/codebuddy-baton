@@ -6,6 +6,12 @@ Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact r
 
 **v0.2.0-beta.1** · Python 3.11+ · [Apache-2.0](LICENSE) · [Changelog](CHANGELOG.md)
 
+## Install with an agent (copy this prompt)
+
+```text
+Please fetch v0.2.0-beta.1 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
+```
+
 ## Quick start
 
 1. Extract a release and open a terminal in its root. Install Python 3.11+, Codex and the standalone [CodeBuddy Code CLI](https://www.codebuddy.cn/docs/cli/installation) with ACP support. Run `codebuddy`, sign in yourself and exit the CLI.
