@@ -6,6 +6,14 @@ Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact r
 
 **v0.2.0-beta.1** · Python 3.11+ · [Apache-2.0](LICENSE) · [Changelog](CHANGELOG.md)
 
+## Why CodeBuddy Baton?
+
+A three-line fix can take several rounds of file searches, test runs and thousands of lines of logs. What you need is the cause, the change and the test result. Feeding every intermediate output back into Codex takes up context. Switching to CodeBuddy by hand means copying instructions and results between apps.
+
+Baton lets Codex plan and review while CodeBuddy executes in a separate session. Stay in the original conversation to check progress, approve actions and collect results.
+
+**How much quota could you save?** Suppose a task would put 20,000 tokens of intermediate output into Codex. If dispatch, status updates and results take 2,000 tokens with Baton, that part of the exchange shrinks by 18,000 tokens (90%). This is an illustrative calculation, not a measured reduction in account usage. Codex still spends tokens on planning and review, and CodeBuddy uses its own quota. Start with tasks that produce long logs and short answers. For a quick question, direct execution usually costs less.
+
 ## Install with an agent (copy this prompt)
 
 ```text
