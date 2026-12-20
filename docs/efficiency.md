@@ -1,8 +1,8 @@
 # 派单效率功能
 
-本文档描述 `cb_send` / `cb_dispatch` 的可选效率参数、MCP 结果层限制、同项目防重复、连续审批失败提醒、无变更证据提示，以及 `cb_usage` / `cb_usage_report` / `cb_task_summary` 三个只读内存统计工具。
+本文档描述 `cb_send` / `cb_dispatch` 的可选效率参数、MCP 结果层限制、同项目防重复、连续审批失败提醒、无变更证据提示，以及 `cb_usage` / `cb_usage_report` / `cb_task_summary` 三个只读统计工具。
 
-所有能力默认兼容：不传新参数时保持原有派单、排队、审批、问答、检查和错误语义；不写盘、不发送网络请求、不调用真实 CLI（离线测试使用 mock ACP）。实现集中在 `cb_baton/efficiency.py`，`cb_baton/manager.py` 与 `cb_baton/server.py` 只做参数透传、生命周期钩子和结果层处理。
+所有能力默认兼容：不传新参数时保持原有派单、排队、审批、问答、检查和错误语义；未配置历史时不写盘、不发送网络请求、不调用真实 CLI（离线测试使用 mock ACP）。实现集中在 `cb_baton/efficiency.py`，`cb_baton/manager.py` 与 `cb_baton/server.py` 只做参数透传、生命周期钩子和结果层处理。
 
 ## 1. `delivery="in_place"`
 
@@ -97,7 +97,7 @@
 
 - 在 `cb_call` 白名单内（`cb_call` 的 `name` 可代理它们），也可作为隐藏工具直接调用（与 `cb_list_runs` 等一致）；
 - 不会加入 `tools/list` 的公开 12 个工具；工具目录大小仍通过原有 `< 4200` 字符测试；
-- 全部**只读本进程内存**，不写盘、不持久化；只统计当前 `_runs` 滑动窗口（`MAX_RUNS = 512`）内仍保留的 run，被清理的更早 run 不再计入；不同进程/重启不累计。
+- 默认**只读本进程内存**，不写盘、不持久化；只统计当前 `_runs` 滑动窗口（`MAX_RUNS = 512`）内仍保留的 run，被清理的更早 run 不再计入；不同进程/重启不累计。
 
 ### 口径与隐私
 
@@ -192,3 +192,31 @@ python3 -m unittest discover -s tests -p 'test_efficiency.py' -v
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Beta 4：回传量与账单是两个指标
+
+`delivery_metrics` 比较同一份最终文本精简前后的字符和 UTF-8 字节，不包含全部 MCP 协议开销、工具中间输出、模型上下文或实际计费。没有同条件对照账单时，不能据此认定省了多少钱。
+
+在源码或解压包根目录运行 `python3 -m cb_baton.compare_costs < pairs.json`。输入为本地 JSON 数组，以下是**虚构示例**：
+
+```json
+[{"pair_id":"example-1","currency":"USD","direct_codex":"1.00","delegated_codex":"0.35","codebuddy":"0.20","same_acceptance":true}]
+```
+
+每对任务应采用相同起点、交付要求和验收标准，分别填入直接执行的 Codex 费用、委派时的 Codex 费用及 CodeBuddy 费用（含失败与重试）。净节省 = 直接费用 − 两种委派费用之和；总比例按总直接费用计算，负值代表多花费。示例净节省 0.45 USD，不代表真实项目。工具仅读取用户提供的金额，不连接账单平台；订阅额度、上下文快照和未知金额不能填作零。
+
+## 按时间查询
+
+Beta 4 支持在 `cb_call` 中传入以下参数。示例统计北京时间 2026 年 12 月 20 日结束的任务，不会自动换算为本地自然日：
+
+```json
+{"name":"cb_usage_report","arguments":{"compact":true,"since":"2026-12-20T00:00:00+08:00","until":"2026-12-21T00:00:00+08:00"}}
+```
+
+- `cb_usage`、`cb_usage_report`、`cb_task_summary` 使用带时区的完成时间；含起点、不含终点，传任一边界均排除未结束任务。两端都传时起点必须早于终点。
+- 报告可传 `workspace_id` 或 `session_id`，二者互斥。精简模式只返回合计和统计范围信息，不附目录、分组明细或逐次用量快照。检查统计按任务计，未请求检查的任务不纳入检查三类计数。
+- 范围仅限可见且仍保留的记录；开启历史后按 run_id 合并内存与本地终态摘要，不会补录启用前的任务。检查 `ledger_error` 判断历史是否可用。
+
+## Beta 4：核对回合用量
+
+通过 `cb_call` 调用 `cb_usage_report`，传入 `{"compact":true}`。查看 `totals.turn_usage` 的 reported_runs 和 runs_without_reported_turn_usage，再按 field_report_counts 判断 field_totals 的覆盖范围。缺失不是零；不从上下文占用或累计快照反推。完整报告的 usage_metering 提供明细。cost_snapshots 和兼容字段 cost_by_currency 均非账单，不能用来计算实际省款。

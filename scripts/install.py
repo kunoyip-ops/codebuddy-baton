@@ -42,7 +42,7 @@ except ModuleNotFoundError:  # pragma: no cover - only on Python < 3.11
     tomllib = None  # type: ignore[assignment]
 
 
-TARGET_VERSION = "0.2.0-beta.3"
+TARGET_VERSION = "0.2.0-beta.4"
 MIN_PYTHON = (3, 11)
 PROJECT_NAME = "codebuddy-baton"
 SERVER_NAME = "codebuddy-baton"
@@ -594,6 +594,8 @@ def build_server(settings: "Settings") -> dict[str, Any]:
         env["CB_BATON_APPROVAL_CHANNEL"] = settings.approval_channel
     if settings.preauth != DEFAULT_PREAUTH:
         env["CB_BATON_PREAUTH"] = settings.preauth
+    if settings.history_dir is not None:
+        env["CB_BATON_HISTORY_DIR"] = str(settings.history_dir)
     return {
         "command": settings.python,
         "args": [str(settings.install_dir / "bin" / "codebuddy-baton")],
@@ -1108,6 +1110,7 @@ class Settings:
     python: str
     approval_channel: str = DEFAULT_APPROVAL_CHANNEL
     preauth: str = DEFAULT_PREAUTH
+    history_dir: Path | None = None
 
 
 def _validate_model_approval(model: str, approval: str) -> None:
@@ -1125,6 +1128,194 @@ def _validate_approval_channel(channel: str) -> None:
 def _validate_preauth(preauth: str) -> None:
     if preauth not in PREAUTH_CHOICES:
         raise InstallError("--preauth 必须是 off 或 project")
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _history_input_text(raw: str | os.PathLike[str], label: str) -> str:
+    try:
+        value = os.fspath(raw)
+    except TypeError as exc:
+        raise InstallError(f"{label} 必须是绝对路径字符串") from exc
+    if isinstance(value, bytes):
+        try:
+            value = os.fsdecode(value)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise InstallError(f"{label} 无法解析：{exc}") from exc
+    text = value.strip()
+    if not text:
+        raise InstallError(f"{label} 必须是非空绝对路径")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise InstallError(f"{label} 不能包含控制字符")
+    try:
+        expanded = os.path.expanduser(text)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise InstallError(f"{label} 无法解析：{exc}") from exc
+    if not Path(expanded).is_absolute():
+        raise InstallError(f"{label} 必须是绝对路径：{text}")
+    return expanded
+
+
+def _validate_history_directory(
+    raw: str | os.PathLike[str],
+    *,
+    workspace_home: Path | None = None,
+    roots: Sequence[Path] = (),
+    home: Path | None = None,
+    install_dir: Path | None = None,
+    label: str = "--history-dir",
+) -> Path:
+    """Validate an independent, absolute history/ledger state directory.
+
+    The directory may exist already (with data that must be preserved) or be
+    created later by the service when its parent exists.  This validator never
+    creates, writes or deletes anything.
+    """
+    expanded = _history_input_text(raw, label)
+    candidate = Path(expanded)
+    if candidate == Path(candidate.anchor):
+        raise InstallError(f"{label} 不能是文件系统根目录：{expanded}")
+    if candidate.name in ("", ".", ".."):
+        raise InstallError(f"{label} 必须是独立目录名（不能为空、. 或 ..）：{expanded}")
+    try:
+        if os.path.lexists(candidate):
+            st = os.lstat(candidate)
+            if stat.S_ISLNK(st.st_mode) or (
+                getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise InstallError(f"{label} 不能是符号链接或 junction：{expanded}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise InstallError(f"{label} 已存在但不是普通目录：{expanded}")
+            resolved = candidate.resolve(strict=True)
+        else:
+            parent = candidate.parent
+            if not parent.exists() or not parent.is_dir():
+                raise InstallError(f"{label} 的父目录不存在或不是目录：{parent}")
+            resolved = parent.resolve(strict=True) / candidate.name
+    except InstallError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise InstallError(f"{label} 无法解析：{exc}") from exc
+    if _is_root(resolved):
+        raise InstallError(f"{label} 不能是文件系统根目录：{resolved}")
+    if home is not None and resolved == home:
+        raise InstallError(f"{label} 不能是用户主目录：{resolved}")
+    if install_dir is not None and (
+        _is_within(resolved, install_dir) or _is_within(install_dir, resolved)
+    ):
+        raise InstallError(f"{label} 不能与安装目录重叠或互为父子目录：{resolved}")
+    for root in roots:
+        if _is_within(resolved, root) or _is_within(root, resolved):
+            raise InstallError(
+                f"{label} 不能与 CB_BATON_ROOTS 重叠或互为父子目录：{resolved}"
+            )
+    if workspace_home is not None and (
+        _is_within(resolved, workspace_home) or _is_within(workspace_home, resolved)
+    ):
+        raise InstallError(
+            f"{label} 不能与 workspace home（CB_BATON_WORKSPACE_HOME）重叠或互为父子目录：{resolved}"
+        )
+    return resolved
+
+
+def _roots_for_history(
+    env: Mapping[str, str], registered_env: Mapping[str, Any] | None = None
+) -> list[Path]:
+    """Collect CB_BATON_ROOTS from the current environment/registration for overlap checks."""
+    raw_values: list[Any] = []
+    if isinstance(registered_env, Mapping):
+        raw_values.append(registered_env.get("CB_BATON_ROOTS"))
+    raw_values.append(env.get("CB_BATON_ROOTS"))
+    roots: list[Path] = []
+    for raw in raw_values:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        for item in raw.split(os.pathsep):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                expanded = os.path.expanduser(item)
+                candidate = Path(expanded)
+                if not candidate.is_absolute():
+                    continue
+                resolved = candidate.resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if _is_root(resolved):
+                continue
+            if resolved not in roots:
+                roots.append(resolved)
+    return roots
+
+
+def _server_env(server: Any) -> dict[str, Any]:
+    if isinstance(server, Mapping):
+        env = server.get("env")
+        if isinstance(env, Mapping):
+            return dict(env)
+    return {}
+
+
+def _registered_server(config_path: Path) -> dict[str, Any] | None:
+    """Return our currently managed Codex server table, if readable."""
+    try:
+        text = _read_config_text(config_path)
+        if text is None or not text.strip():
+            return None
+        parsed = _parse_toml_text(text, str(config_path))
+        server = _existing_server(parsed, str(config_path))
+    except InstallError:
+        return None
+    if isinstance(server, dict) and server_is_ours(server):
+        return server
+    return None
+
+
+def _resolve_history_setting(
+    args: argparse.Namespace,
+    settings: Settings,
+    env: Mapping[str, str],
+    registered_server: Mapping[str, Any] | None,
+) -> Path | None:
+    """Resolve history config: explicit flags > current registration > disabled.
+
+    meta.json is deliberately not consulted: a stale recorded value must never
+    resurrect a history directory that the user removed from the registration.
+    """
+    if getattr(args, "no_history", False):
+        return None
+    reg_env = _server_env(registered_server)
+    raw = getattr(args, "history_dir", None)
+    label = "--history-dir"
+    if raw is None:
+        raw = reg_env.get("CB_BATON_HISTORY_DIR")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return None
+        label = "已注册的 CB_BATON_HISTORY_DIR"
+    roots = _roots_for_history(env, reg_env)
+    try:
+        return _validate_history_directory(
+            raw,
+            workspace_home=settings.workspace_home,
+            roots=roots,
+            home=_home_dir(env),
+            install_dir=settings.install_dir,
+            label=label,
+        )
+    except InstallError as exc:
+        if label != "--history-dir":
+            raise InstallError(
+                f"{exc}；请使用 --history-dir 指定合法目录，或使用 --no-history 清除该配置（不会删除已有数据）"
+            ) from exc
+        raise
+
+
+def _history_summary(history_dir: Path | None) -> str:
+    if history_dir is None:
+        return "历史目录：未启用（默认关闭；CB_BATON_HISTORY_DIR 未写入）"
+    return f"历史目录：{history_dir}（CB_BATON_HISTORY_DIR；安装/更新不会删除已有历史数据）"
 
 
 def _stricter_approval(a: str | None, b: str | None) -> str | None:
@@ -1242,7 +1433,11 @@ def _resolve_preauth_mode(
     return DEFAULT_PREAUTH
 
 
-def _validate_layout(settings: Settings, env: Mapping[str, str]) -> None:
+def _validate_layout(
+    settings: Settings,
+    env: Mapping[str, str],
+    roots: Sequence[Path] | None = None,
+) -> None:
     home = _home_dir(env)
     for label, p in (
         ("安装目录", settings.install_dir),
@@ -1272,6 +1467,15 @@ def _validate_layout(settings: Settings, env: Mapping[str, str]) -> None:
             raise InstallError(f"Codex 配置路径已存在但不是普通文件：{settings.codex_config}")
     if _is_root(settings.codex_config) or settings.codex_config == home:
         raise InstallError("Codex 配置路径不能是根目录或用户主目录")
+    if settings.history_dir is not None:
+        _validate_history_directory(
+            settings.history_dir,
+            workspace_home=settings.workspace_home,
+            roots=_roots_for_history(env) if roots is None else roots,
+            home=home,
+            install_dir=settings.install_dir,
+            label="--history-dir",
+        )
 
 
 def _default_paths(env: Mapping[str, str]) -> dict[str, Path]:
@@ -1469,6 +1673,7 @@ def _build_meta(
         "bin_dir": str(settings.bin_dir),
         "data_dir": str(settings.data_dir),
         "workspace_home": str(settings.workspace_home),
+        "history_dir": str(settings.history_dir) if settings.history_dir is not None else None,
         "codex_config": str(settings.codex_config),
         "codex_registered": bool(codex_registered),
         "python": settings.python,
@@ -1771,6 +1976,13 @@ def _settings_from_meta(meta: Mapping[str, Any], python_exe: str, cli_path: str 
         _validate_approval_channel(channel)
         preauth = str(meta.get("preauth", DEFAULT_PREAUTH)).strip().lower()
         _validate_preauth(preauth)
+        raw_history = meta.get("history_dir")
+        if raw_history is None:
+            history_dir = None
+        elif isinstance(raw_history, str):
+            history_dir = Path(raw_history) if raw_history.strip() else None
+        else:
+            raise InstallError("安装记录中的 history_dir 必须是字符串或 null")
         return Settings(
             install_dir=Path(str(meta["install_dir"])),
             bin_dir=Path(str(meta["bin_dir"])),
@@ -1781,6 +1993,7 @@ def _settings_from_meta(meta: Mapping[str, Any], python_exe: str, cli_path: str 
             approval=str(meta.get("approval", DEFAULT_APPROVAL)),
             approval_channel=channel,
             preauth=preauth,
+            history_dir=history_dir,
             cli_path=cli_path,
             python=python_exe,
         )
@@ -1806,6 +2019,128 @@ def _diff_server_fields(actual: Any, expected: Mapping[str, Any]) -> list[str]:
     return diffs
 
 
+def _diagnose_history_dir(
+    meta: Mapping[str, Any],
+    env: Mapping[str, str],
+    registered_server: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read-only diagnosis of the effective history/ledger directory."""
+    meta_value = meta.get("history_dir")
+    recorded = meta_value.strip() if isinstance(meta_value, str) and meta_value.strip() else None
+    reg_env = _server_env(registered_server)
+    reg_value = reg_env.get("CB_BATON_HISTORY_DIR")
+    registered = reg_value.strip() if isinstance(reg_value, str) and reg_value.strip() else None
+    codex_registered = bool(meta.get("codex_registered"))
+
+    workspace: Path | None = None
+    ws_raw = meta.get("workspace_home")
+    if isinstance(ws_raw, str) and ws_raw.strip():
+        try:
+            workspace = _expand_path(ws_raw)
+        except InstallError:
+            workspace = None
+    extra_workspaces: list[Path] = []
+    reg_ws_raw = reg_env.get("CB_BATON_WORKSPACE_HOME")
+    if isinstance(reg_ws_raw, str) and reg_ws_raw.strip():
+        try:
+            reg_ws = _expand_path(reg_ws_raw)
+        except InstallError:
+            reg_ws = None
+        if reg_ws is not None and reg_ws != workspace:
+            extra_workspaces.append(reg_ws)
+    install_dir: Path | None = None
+    inst_raw = meta.get("install_dir")
+    if isinstance(inst_raw, str) and inst_raw.strip():
+        try:
+            install_dir = _expand_path(inst_raw)
+        except InstallError:
+            install_dir = None
+
+    roots = _roots_for_history(env, reg_env)
+    home = _home_dir(env)
+    problems: list[str] = []
+
+    def validate(raw: str | None, label: str) -> Path | None:
+        if raw is None:
+            return None
+        try:
+            resolved = _validate_history_directory(
+                raw,
+                workspace_home=workspace,
+                roots=roots,
+                home=home,
+                install_dir=install_dir,
+                label=label,
+            )
+        except InstallError as exc:
+            problems.append(str(exc))
+            return None
+        for other in extra_workspaces:
+            if _is_within(resolved, other) or _is_within(other, resolved):
+                problems.append(
+                    f"{label} 不能与 Codex 注册中的 workspace home 重叠或互为父子目录：{resolved}"
+                )
+                break
+        return resolved
+
+    registered_path = validate(registered, "Codex 注册中的 CB_BATON_HISTORY_DIR")
+    recorded_path = validate(recorded, "安装记录中的 history_dir")
+    if codex_registered and registered_server is not None:
+        if registered is None and recorded is not None:
+            problems.append(
+                "安装记录仍记录历史目录，但 Codex 注册未配置 CB_BATON_HISTORY_DIR（默认关闭）；"
+                "update 不会从陈旧 meta 自动恢复，请用 --history-dir 重新启用或 --no-history 清理记录"
+            )
+        elif registered is not None and recorded is None:
+            problems.append(
+                "Codex 注册已配置 CB_BATON_HISTORY_DIR，但安装记录未记录该设置；请重新运行 update 同步"
+            )
+        elif registered_path is not None and recorded_path is not None and registered_path != recorded_path:
+            problems.append(
+                f"历史目录不一致：安装记录 {recorded_path}，Codex 注册 {registered_path}"
+            )
+
+    if codex_registered and registered_server is not None:
+        active = registered_path
+    elif registered_path is not None and recorded is None:
+        active = registered_path
+    else:
+        active = recorded_path if recorded_path is not None else registered_path
+
+    created = bool(active is not None and os.path.lexists(active))
+    if active is not None:
+        if created:
+            if not os.access(active, os.R_OK | os.W_OK):
+                problems.append(f"历史目录不可读或不可写：{active}")
+        else:
+            parent = active.parent
+            if not os.access(parent, os.W_OK | os.X_OK):
+                problems.append(f"历史目录尚未创建，且父目录不可写：{parent}")
+
+    ok = not problems
+    enabled = bool(ok and active is not None)
+    detail: dict[str, Any] = {
+        "enabled": enabled,
+        "configured": bool(recorded is not None or registered is not None),
+        "dir": str(active) if active is not None else None,
+        "registered": registered is not None,
+        "recorded": recorded is not None,
+        "created": created,
+    }
+    if problems:
+        detail["error"] = "；".join(problems)
+        message = "历史目录配置有误：" + "；".join(problems)
+    elif active is None:
+        message = "历史目录未配置（默认关闭）；不会写入 CB_BATON_HISTORY_DIR，不影响原有发送与审批"
+    elif created:
+        message = f"历史目录已启用且合法：{active}（安装器不创建、不删除历史数据）"
+    else:
+        message = f"历史目录已配置：{active}（尚未创建；首次使用历史/账本时由服务创建，doctor 不创建）"
+    check = _check("history_dir", ok, message, **detail)
+    info = {"ok": ok, **detail}
+    return check, info
+
+
 def collect_doctor(
     args: argparse.Namespace,
     env: Mapping[str, str],
@@ -1824,6 +2159,15 @@ def collect_doctor(
         f"平台 {platform_info.detail}",
         platform=pyplatform.system(), arch=pyplatform.machine(),
     ))
+    history_info: dict[str, Any] = {
+        "ok": True,
+        "enabled": False,
+        "configured": False,
+        "dir": None,
+        "registered": False,
+        "recorded": False,
+        "created": False,
+    }
 
     install_dir_raw = getattr(args, "install_dir", None) or env.get("CB_BATON_INSTALL_DIR")
     install_dir = _expand_path(install_dir_raw) if install_dir_raw else _default_paths(env)["install_dir"]
@@ -1834,6 +2178,16 @@ def collect_doctor(
     elif meta is None:
         checks.append(_check("install", False, f"未发现安装：{install_dir / META_NAME} 不存在", install_dir=str(install_dir)))
     else:
+        registered_server: dict[str, Any] | None = None
+        cfg_raw = meta.get("codex_config")
+        if isinstance(cfg_raw, str) and cfg_raw.strip():
+            registered_server = _registered_server(Path(cfg_raw))
+        history_check, history_info = _diagnose_history_dir(
+            meta,
+            env,
+            registered_server if meta.get("codex_registered") else None,
+        )
+        checks.append(history_check)
         missing: list[str] = []
         modified: list[str] = []
         for rel, entry in sorted(meta["files"].items()):
@@ -1977,6 +2331,7 @@ def collect_doctor(
                             approval=paths_settings.approval,
                             approval_channel=paths_settings.approval_channel,
                             preauth=paths_settings.preauth,
+                            history_dir=paths_settings.history_dir,
                             cli_path=cli_info.path,
                             python=str(meta.get("python") or _python_executable()),
                         ))
@@ -2029,6 +2384,8 @@ def collect_doctor(
         "python": pyplatform.python_version(),
         "checks": checks,
         "summary": summary,
+        "history": history_info,
+        "history_dir": history_info.get("dir"),
         "login": {"auth_verified": False, "guidance": LOGIN_GUIDANCE},
         "cli": {"found": bool(cli_info.path), "path": cli_info.path, "version": cli_info.version},
     }
@@ -2107,6 +2464,10 @@ def cmd_install(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str
     codex_enabled = getattr(args, "codex", None)
     if codex_enabled is None:
         codex_enabled = True
+    registered_server = _registered_server(settings.codex_config)
+    registered_env = _server_env(registered_server)
+    settings.history_dir = _resolve_history_setting(args, settings, env, registered_server)
+    _validate_layout(settings, env, roots=_roots_for_history(env, registered_env))
     settings.preauth = _resolve_preauth_mode(
         getattr(args, "preauth", None), old_meta, settings.codex_config, bool(codex_enabled),
     )
@@ -2140,6 +2501,7 @@ def cmd_install(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str
         "bin_dir": str(settings.bin_dir),
         "data_dir": str(settings.data_dir),
         "workspace_home": str(settings.workspace_home),
+        "history_dir": str(settings.history_dir) if settings.history_dir is not None else None,
         "codex_config": str(settings.codex_config),
         "codex": apply_result.codex,
         "cli": {
@@ -2165,6 +2527,7 @@ def cmd_install(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str
              f"  审批模式：{settings.approval}（CB_BATON_APPROVAL）",
              f"  项目预授权：{settings.preauth}（CB_BATON_PREAUTH；默认 off）",
              f"  workspace home：{settings.workspace_home}",
+             f"  {_history_summary(settings.history_dir)}",
              f"  Codex 配置：{apply_result.codex.get('config_path')}（{apply_result.codex.get('action')}）"]
     if apply_result.codex.get("backup"):
         lines.append(f"  Codex 配置备份：{apply_result.codex['backup']}")
@@ -2316,11 +2679,15 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         approval=resolved_approval.strip().lower(),
         approval_channel=resolved_channel,
         preauth=resolved_preauth,
+        history_dir=None,
         cli_path=None,
         python=_python_executable(),
     )
     _validate_model_approval(settings.model, settings.approval)
-    _validate_layout(settings, env)
+    registered_server = _registered_server(settings.codex_config)
+    registered_env = _server_env(registered_server)
+    settings.history_dir = _resolve_history_setting(args, settings, env, registered_server)
+    _validate_layout(settings, env, roots=_roots_for_history(env, registered_env))
     warnings: list[str] = []
     if getattr(args, "cli", None):
         probe = validate_cli(args.cli)
@@ -2360,6 +2727,9 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         and str(old_meta.get("bin_dir")) == str(settings.bin_dir)
         and str(old_meta.get("data_dir")) == str(settings.data_dir)
         and str(old_meta.get("workspace_home")) == str(settings.workspace_home)
+        and old_meta.get("history_dir") == (
+            str(settings.history_dir) if settings.history_dir is not None else None
+        )
         and str(old_meta.get("codex_config")) == str(settings.codex_config)
         and old_meta.get("cli_path") == settings.cli_path
         and old_meta.get("model") == settings.model
@@ -2379,6 +2749,7 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         result: dict[str, Any] = {
             "command": "update", "ok": True, "changed": False, "version": TARGET_VERSION,
             "previous_version": old_version, "install_dir": str(settings.install_dir),
+            "history_dir": str(settings.history_dir) if settings.history_dir is not None else None,
             "message": "已是最新版本且文件/配置无变化，未写入任何文件",
             "codex": {"action": "unchanged", "changed": False, "backup": None},
             "install_backup": None, "cli": {"found": bool(cli_info.path), "path": cli_info.path, "version": cli_info.version, "installed_now": installed_now},
@@ -2392,6 +2763,7 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         lines = [f"codebuddy-baton 已是最新（{TARGET_VERSION}），文件与配置均无变化。"]
         lines.append(f"  {_model_summary(settings.model)}")
         lines.append(f"  项目预授权：{settings.preauth}（CB_BATON_PREAUTH；默认 off）")
+        lines.append(f"  {_history_summary(settings.history_dir)}")
         lines.extend(_warnings_lines(warnings))
         lines.append(f"  {LOGIN_GUIDANCE}")
         return 0, result, lines
@@ -2409,6 +2781,7 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
         "bin_dir": str(settings.bin_dir),
         "data_dir": str(settings.data_dir),
         "workspace_home": str(settings.workspace_home),
+        "history_dir": str(settings.history_dir) if settings.history_dir is not None else None,
         "codex_config": str(settings.codex_config),
         "codex": apply_result.codex,
         "cli": {"found": bool(cli_info.path), "path": cli_info.path, "version": cli_info.version, "installed_now": installed_now, "source": cli_info.source},
@@ -2430,6 +2803,7 @@ def cmd_update(args: argparse.Namespace) -> tuple[int, dict[str, Any], list[str]
     if apply_result.install_backup:
         lines.append(f"  旧安装备份：{apply_result.install_backup}")
     lines.append(f"  {_model_summary(settings.model)}；审批模式：{settings.approval}；项目预授权：{settings.preauth}；workspace home：{settings.workspace_home}")
+    lines.append(f"  {_history_summary(settings.history_dir)}")
     if cli_info.path:
         lines.append(f"  CLI：{cli_info.path}（{cli_info.version}）")
     else:
@@ -2734,6 +3108,22 @@ def _add_codex_toggle(parser: argparse.ArgumentParser, help_on: str, help_off: s
     group.add_argument("--no-codex", dest="codex", action="store_false", help=help_off)
 
 
+def _add_history_toggle(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--history-dir",
+        metavar="PATH",
+        default=None,
+        help="启用跨进程历史/账本并写入 CB_BATON_HISTORY_DIR（必须是工作区外的独立绝对目录；默认关闭）",
+    )
+    group.add_argument(
+        "--no-history",
+        dest="no_history",
+        action="store_true",
+        help="从 Codex 注册清除 CB_BATON_HISTORY_DIR（不删除已有历史/账本数据）",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="install.py",
@@ -2749,6 +3139,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--approval", metavar="MODE", default=None, help=f"CB_BATON_APPROVAL（默认：{DEFAULT_APPROVAL}；可选 native/reject/hybrid）")
     p_install.add_argument("--approval-channel", metavar="CHANNEL", default=None, help="CB_BATON_APPROVAL_CHANNEL（默认：auto；可选 auto/client/silent）")
     p_install.add_argument("--preauth", metavar="MODE", default=None, help="CB_BATON_PREAUTH（默认：off；可选 off/project；project 仅显式 opt-in，仍需 hybrid 搭配 client 或 silent 才生效）")
+    _add_history_toggle(p_install)
     _add_cli_consent(p_install)
     _add_codex_toggle(p_install, "注册 Codex MCP（install 默认）", "不修改 Codex 配置", None)
     p_install.add_argument("--force", action="store_true", help="明确覆盖非本安装器管理的同名 Codex server / 安装目录 / 启动器（会先备份）")
@@ -2760,6 +3151,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--approval", metavar="MODE", default=None, help="覆盖 CB_BATON_APPROVAL（native/reject/hybrid；不传时保留已有审批模式，不降低保护）")
     p_update.add_argument("--approval-channel", metavar="CHANNEL", default=None, help="覆盖 CB_BATON_APPROVAL_CHANNEL（auto/client/silent；不传时保留已有渠道设置）")
     p_update.add_argument("--preauth", metavar="MODE", default=None, help="覆盖 CB_BATON_PREAUTH（off/project；不传时保留已有预授权配置，默认 off）")
+    _add_history_toggle(p_update)
     p_update.add_argument("--allow-downgrade", action="store_true", help="允许安装比现有版本更旧的发布包")
     _add_cli_consent(p_update)
     _add_codex_toggle(p_update, "确保注册 Codex MCP", "跳过 Codex 配置修改", None)

@@ -288,7 +288,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         result = self.parse_json(first)
         self.assertTrue(result["ok"])
         self.assertEqual(result["version"], installer.TARGET_VERSION)
-        self.assertEqual(result["version"], "0.2.0-beta.3")
+        self.assertEqual(result["version"], "0.2.0-beta.4")
         self.assertEqual(result["codex"]["action"], "added")
         self.assertTrue(Path(result["codex"]["backup"]).is_file())
         self.assertEqual(Path(result["codex"]["backup"]).read_bytes(), manifest_before)
@@ -306,7 +306,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         self.assertEqual(list(self.install_dir.rglob("*.pyc")), [])
         meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["name"], "codebuddy-baton")
-        self.assertEqual(meta["version"], "0.2.0-beta.3")
+        self.assertEqual(meta["version"], "0.2.0-beta.4")
         self.assertEqual(meta["model"], "deepseek-v4.1-flash")
         self.assertEqual(meta["approval"], "native")
         self.assertTrue(meta["codex_registered"])
@@ -366,7 +366,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
         doc = self.parse_json(doctor)
         self.assertTrue(doc["ok"])
-        self.assertEqual(doc["installed_version"], "0.2.0-beta.3")
+        self.assertEqual(doc["installed_version"], "0.2.0-beta.4")
         checks = {c["name"]: c for c in doc["checks"]}
         for name in ("python", "platform", "install", "workspace_home", "wrapper", "cli", "codex", "login"):
             self.assertIn(name, checks)
@@ -870,12 +870,12 @@ class InstallerUpdateTests(InstallerTestBase):
         up = self.parse_json(update)
         self.assertTrue(up["ok"], up)
         self.assertTrue(up["changed"])
-        self.assertEqual(up["version"], "0.2.0-beta.3")
-        self.assertEqual(up["previous_version"], "0.2.0-beta.3")
+        self.assertEqual(up["version"], "0.2.0-beta.4")
+        self.assertEqual(up["previous_version"], "0.2.0-beta.4")
         self.assertEqual((self.install_dir / "cb_baton" / "release_marker.py").read_text(encoding="utf-8"), "# v2 release marker\n")
         new_meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertIn("cb_baton/release_marker.py", new_meta["files"])
-        self.assertEqual(new_meta["version"], "0.2.0-beta.3")
+        self.assertEqual(new_meta["version"], "0.2.0-beta.4")
         tree_backup = Path(up["install_backup"])
         self.assertTrue(tree_backup.is_dir())
         self.assertFalse((tree_backup / "cb_baton" / "release_marker.py").exists())
@@ -1278,7 +1278,7 @@ class InstallerUpdateTests(InstallerTestBase):
         allowed_result = self.parse_json(allowed)
         self.assertTrue(allowed_result["ok"])
         self.assertEqual(allowed_result["previous_version"], "9.9.9")
-        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["version"], "0.2.0-beta.3")
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["version"], "0.2.0-beta.4")
 
     def test_update_unlocks_legacy_default_cb_baton_model_with_backup(self) -> None:
         cli = self.make_fake_cli()
@@ -1327,6 +1327,410 @@ class InstallerUpdateTests(InstallerTestBase):
         doc2 = self.parse_json(healthy)
         self.assertTrue(doc2["ok"])
         self.assertFalse({c["name"]: c for c in doc2["checks"]}["model"]["detail"]["locked"])
+
+
+class InstallerHistoryTests(InstallerTestBase):
+    def new_history_dir(self, name: str = "history state 历史") -> Path:
+        path = self.case_dir / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_default_off_explicit_history_dir_and_doctor(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        history = self.new_history_dir()
+        (history / "sessions.json").write_text('{"sessions": []}\n', encoding="utf-8")
+        (history / ".ledger").mkdir()
+        (history / ".ledger" / "runs.sqlite3").write_bytes(b"keep-ledger-data")
+
+        default = self.run_installer(self.install_args(["--no-install-cli", "--json"], cli=cli), env=env)
+        self.assertEqual(default.returncode, 0, default.stderr + default.stdout)
+        default_result = self.parse_json(default)
+        self.assertIsNone(default_result["history_dir"])
+        self.assertNotIn("CB_BATON_HISTORY_DIR", self.server()["env"])
+        self.assertIsNone(json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))["history_dir"])
+
+        doctor_default = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(doctor_default.returncode, 0, doctor_default.stdout + doctor_default.stderr)
+        doc_default = self.parse_json(doctor_default)
+        history_check = {c["name"]: c for c in doc_default["checks"]}["history_dir"]
+        self.assertTrue(history_check["ok"], history_check)
+        self.assertFalse(history_check["detail"]["enabled"])
+        self.assertIsNone(doc_default["history_dir"])
+        self.assertFalse(doc_default["history"]["enabled"])
+
+        enabled = self.run_installer(
+            self.install_args(["--history-dir", str(history), "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(enabled.returncode, 0, enabled.stderr + enabled.stdout)
+        enabled_result = self.parse_json(enabled)
+        self.assertEqual(enabled_result["history_dir"], str(history.resolve()))
+        self.assertEqual(self.server()["env"]["CB_BATON_HISTORY_DIR"], str(history.resolve()))
+        meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["history_dir"], str(history.resolve()))
+        self.assertEqual((history / "sessions.json").read_text(encoding="utf-8"), '{"sessions": []}\n')
+        self.assertEqual((history / ".ledger" / "runs.sqlite3").read_bytes(), b"keep-ledger-data")
+
+        doctor = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+        doc = self.parse_json(doctor)
+        self.assertTrue(doc["ok"], doc)
+        history_check = {c["name"]: c for c in doc["checks"]}["history_dir"]
+        self.assertTrue(history_check["ok"], history_check)
+        self.assertTrue(history_check["detail"]["enabled"])
+        self.assertEqual(history_check["detail"]["dir"], str(history.resolve()))
+        self.assertEqual(doc["history_dir"], str(history.resolve()))
+        self.assertTrue(doc["history"]["enabled"])
+
+        # Re-running install without the flag preserves the already-registered directory.
+        again = self.run_installer(self.install_args(["--no-install-cli", "--json"], cli=cli), env=env)
+        self.assertEqual(again.returncode, 0, again.stderr + again.stdout)
+        again_result = self.parse_json(again)
+        self.assertEqual(again_result["history_dir"], str(history.resolve()))
+        self.assertEqual(self.server()["env"]["CB_BATON_HISTORY_DIR"], str(history.resolve()))
+        self.assertEqual((history / ".ledger" / "runs.sqlite3").read_bytes(), b"keep-ledger-data")
+
+        # Human output describes both states.
+        human = self.run_installer(self.install_args(["--no-install-cli"], cli=cli), env=env)
+        self.assertEqual(human.returncode, 0, human.stderr + human.stdout)
+        self.assertIn("历史目录", human.stdout)
+        self.assertIn(str(history.resolve()), human.stdout)
+
+    def test_update_keeps_registered_history_and_does_not_restore_deleted_from_stale_meta(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        history = self.new_history_dir()
+        state = history / "sessions.json"
+        state.write_text('{"kept": true}\n', encoding="utf-8")
+        install = self.run_installer(
+            self.install_args(["--history-dir", str(history), "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        pkg = self.make_package(self.case_dir / "pkg history update", marker="# history update marker\n")
+
+        update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"],
+            env=env,
+            script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(update.returncode, 0, update.stderr + update.stdout)
+        up = self.parse_json(update)
+        self.assertTrue(up["ok"], up)
+        self.assertEqual(up["history_dir"], str(history.resolve()))
+        self.assertEqual(self.server()["env"]["CB_BATON_HISTORY_DIR"], str(history.resolve()))
+        meta_path = self.install_dir / "meta.json"
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["history_dir"], str(history.resolve()))
+        self.assertEqual(state.read_text(encoding="utf-8"), '{"kept": true}\n')
+
+        # Simulate the user deleting the registration entry while meta.json stays stale.
+        text = self.codex_config.read_text(encoding="utf-8")
+        stale = "\n".join(
+            line for line in text.splitlines() if "CB_BATON_HISTORY_DIR" not in line
+        ) + "\n"
+        self.assertNotEqual(stale, text)
+        self.write_config(stale)
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["history_dir"], str(history.resolve()))
+
+        doctor_stale = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(doctor_stale.returncode, 1, doctor_stale.stdout + doctor_stale.stderr)
+        stale_doc = self.parse_json(doctor_stale)
+        checks = {c["name"]: c for c in stale_doc["checks"]}
+        self.assertFalse(checks["codex"]["ok"])
+        self.assertIn("env.CB_BATON_HISTORY_DIR", checks["codex"]["detail"]["mismatched_fields"])
+        self.assertFalse(checks["history_dir"]["ok"])
+        self.assertIn("陈旧 meta", checks["history_dir"]["detail"]["error"])
+
+        # Update must trust the current registration, not resurrect the stale meta value.
+        update2 = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"],
+            env=env,
+            script=pkg / "scripts" / "install.py",
+        )
+        self.assertEqual(update2.returncode, 0, update2.stderr + update2.stdout)
+        up2 = self.parse_json(update2)
+        self.assertTrue(up2["ok"], up2)
+        self.assertTrue(up2["changed"])
+        self.assertIsNone(up2["history_dir"])
+        self.assertNotIn("CB_BATON_HISTORY_DIR", self.server()["env"])
+        self.assertIsNone(json.loads(meta_path.read_text(encoding="utf-8"))["history_dir"])
+        self.assertEqual(state.read_text(encoding="utf-8"), '{"kept": true}\n')
+
+        doctor = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+        doc = self.parse_json(doctor)
+        self.assertTrue(doc["ok"], doc)
+        self.assertFalse(doc["history"]["enabled"])
+
+    def test_update_follows_current_manual_registered_history_override(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        first = self.new_history_dir("history first")
+        second = self.new_history_dir("history second")
+        (first / "sessions.json").write_text("first\n", encoding="utf-8")
+        (second / "sessions.json").write_text("second\n", encoding="utf-8")
+        install = self.run_installer(
+            self.install_args(["--history-dir", str(first), "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        text = self.codex_config.read_text(encoding="utf-8")
+        changed = text.replace(
+            f'CB_BATON_HISTORY_DIR = "{first.resolve()}"',
+            f'CB_BATON_HISTORY_DIR = "{second.resolve()}"',
+            1,
+        )
+        self.assertNotEqual(changed, text)
+        self.write_config(changed)
+
+        doctor = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(doctor.returncode, 1, doctor.stdout + doctor.stderr)
+        checks = {c["name"]: c for c in self.parse_json(doctor)["checks"]}
+        self.assertFalse(checks["history_dir"]["ok"])
+        self.assertIn("不一致", checks["history_dir"]["detail"]["error"])
+
+        update = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"], env=env,
+        )
+        self.assertEqual(update.returncode, 0, update.stderr + update.stdout)
+        up = self.parse_json(update)
+        self.assertTrue(up["ok"], up)
+        self.assertEqual(up["history_dir"], str(second.resolve()))
+        self.assertEqual(self.server()["env"]["CB_BATON_HISTORY_DIR"], str(second.resolve()))
+        meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["history_dir"], str(second.resolve()))
+        self.assertEqual((first / "sessions.json").read_text(encoding="utf-8"), "first\n")
+        self.assertEqual((second / "sessions.json").read_text(encoding="utf-8"), "second\n")
+
+    def test_no_history_clears_registration_but_preserves_state_data(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        history = self.new_history_dir()
+        files = {
+            "sessions.json": '{"sessions": []}\n',
+            ".ledger/runs.sqlite3": "ledger-data",
+            ".locks/session.lock": "lock-data",
+            "user-note.txt": "keep me\n",
+        }
+        for rel, content in files.items():
+            path = history / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        install = self.run_installer(
+            self.install_args(["--history-dir", str(history), "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        meta_path = self.install_dir / "meta.json"
+
+        cleared = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--no-history", "--json"], env=env,
+        )
+        self.assertEqual(cleared.returncode, 0, cleared.stderr + cleared.stdout)
+        result = self.parse_json(cleared)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["codex"]["action"], "updated")
+        self.assertTrue(Path(result["codex"]["backup"]).is_file())
+        self.assertIsNone(result["history_dir"])
+        self.assertNotIn("CB_BATON_HISTORY_DIR", self.server()["env"])
+        self.assertIsNone(json.loads(meta_path.read_text(encoding="utf-8"))["history_dir"])
+        self.assertTrue(history.is_dir())
+        for rel, content in files.items():
+            self.assertEqual((history / rel).read_text(encoding="utf-8"), content)
+
+        doctor = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+        doc = self.parse_json(doctor)
+        self.assertTrue(doc["ok"], doc)
+        checks = {c["name"]: c for c in doc["checks"]}
+        self.assertTrue(checks["history_dir"]["ok"], checks["history_dir"])
+        self.assertFalse(checks["history_dir"]["detail"]["enabled"])
+        self.assertFalse(doc["history"]["enabled"])
+        self.assertIsNone(doc["history_dir"])
+
+        # Conflicting flags are a usage error and leave config/meta untouched.
+        config_before = self.codex_config.read_bytes()
+        meta_before = meta_path.read_bytes()
+        log_before = self.log_lines()
+        conflict = self.run_installer(
+            [
+                "update", "--install-dir", str(self.install_dir),
+                "--history-dir", str(history), "--no-history", "--json",
+            ],
+            env=env,
+        )
+        self.assertEqual(conflict.returncode, 2, conflict.stdout + conflict.stderr)
+        self.assertEqual(self.codex_config.read_bytes(), config_before)
+        self.assertEqual(meta_path.read_bytes(), meta_before)
+        self.assertEqual(self.log_lines(), log_before)
+
+    def test_invalid_history_dirs_rejected_without_changes(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        self.write_config(UNRELATED_CONFIG)
+        config_before = self.codex_config.read_bytes()
+        self.workspace_home.mkdir(parents=True)
+        existing_file = self.case_dir / "history not a dir"
+        existing_file.write_text("file\n", encoding="utf-8")
+        root_dir = self.case_dir / "static workspace root"
+        root_dir.mkdir()
+        link_path = self.case_dir / "history link"
+        link_supported = True
+        try:
+            link_path.symlink_to(self.new_history_dir("link target"), target_is_directory=True)
+        except (OSError, NotImplementedError):
+            link_supported = False
+
+        cases: list[tuple[str, str, dict[str, str], str]] = [
+            ("relative", "relative/history", {}, "绝对"),
+            ("root", str(Path("/")), {}, "根目录"),
+            ("home", str(self.home), {}, "主目录"),
+            ("file", str(existing_file), {}, "不是普通目录"),
+            ("missing-parent", str(self.case_dir / "missing parent" / "history"), {}, "父目录"),
+            ("workspace-equal", str(self.workspace_home), {}, "workspace home"),
+            ("workspace-child", str(self.workspace_home / "history"), {}, "workspace home"),
+            ("workspace-parent", str(self.data_dir), {}, "workspace home"),
+            ("root-equal", str(root_dir), {"CB_BATON_ROOTS": str(root_dir)}, "CB_BATON_ROOTS"),
+            ("root-child", str(root_dir / "history"), {"CB_BATON_ROOTS": str(root_dir)}, "CB_BATON_ROOTS"),
+        ]
+        if link_supported:
+            cases.append(("symlink", str(link_path), {}, "符号链接"))
+
+        for name, raw, extra_env, needle in cases:
+            with self.subTest(case=name):
+                env_use = self.base_env(extra_env) if extra_env else env
+                cp = self.run_installer(
+                    self.install_args(["--history-dir", raw, "--no-install-cli", "--json"], cli=cli),
+                    env=env_use,
+                )
+                self.assertEqual(cp.returncode, 1, cp.stdout + cp.stderr)
+                result = self.parse_json(cp)
+                self.assertFalse(result["ok"])
+                self.assertIn("--history-dir", result["error"])
+                self.assertIn(needle, result["error"])
+                self.assertEqual(self.codex_config.read_bytes(), config_before)
+                self.assertFalse(self.install_dir.exists())
+                self.assertFalse(installer._wrapper_path(self.bin_dir).exists())
+                self.assertEqual(self.log_lines(), [])
+
+    def test_update_rejects_invalid_registered_history_until_explicit_fix(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        history = self.new_history_dir()
+        state = history / "sessions.json"
+        state.write_text('{"state": "keep"}\n', encoding="utf-8")
+        install = self.run_installer(
+            self.install_args(["--history-dir", str(history), "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        meta_path = self.install_dir / "meta.json"
+        text = self.codex_config.read_text(encoding="utf-8")
+        broken = text.replace(
+            f'CB_BATON_HISTORY_DIR = "{history.resolve()}"',
+            'CB_BATON_HISTORY_DIR = "relative/history"',
+            1,
+        )
+        self.assertNotEqual(broken, text)
+        self.write_config(broken)
+        config_before = self.codex_config.read_bytes()
+        meta_before = meta_path.read_bytes()
+        backups_before = sorted((self.data_dir / "backups").glob("install-*"))
+
+        bad = self.run_installer(
+            ["update", "--install-dir", str(self.install_dir), "--json"], env=env,
+        )
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        result = self.parse_json(bad)
+        self.assertFalse(result["ok"])
+        self.assertIn("CB_BATON_HISTORY_DIR", result["error"])
+        self.assertIn("绝对", result["error"])
+        self.assertIn("--no-history", result["error"])
+        self.assertEqual(self.codex_config.read_bytes(), config_before)
+        self.assertEqual(meta_path.read_bytes(), meta_before)
+        self.assertEqual(sorted((self.data_dir / "backups").glob("install-*")), backups_before)
+        self.assertEqual(state.read_text(encoding="utf-8"), '{"state": "keep"}\n')
+
+        fixed = self.run_installer(
+            [
+                "update", "--install-dir", str(self.install_dir),
+                "--history-dir", str(history), "--json",
+            ],
+            env=env,
+        )
+        self.assertEqual(fixed.returncode, 0, fixed.stderr + fixed.stdout)
+        fixed_result = self.parse_json(fixed)
+        self.assertTrue(fixed_result["ok"], fixed_result)
+        self.assertEqual(fixed_result["history_dir"], str(history.resolve()))
+        self.assertEqual(self.server()["env"]["CB_BATON_HISTORY_DIR"], str(history.resolve()))
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["history_dir"], str(history.resolve()))
+        self.assertEqual(state.read_text(encoding="utf-8"), '{"state": "keep"}\n')
+
+    def test_doctor_diagnoses_filesystem_and_roots_problems_without_mutating(self) -> None:
+        cli = self.make_fake_cli()
+        env = self.base_env()
+        history = self.new_history_dir()
+        state = history / "sessions.json"
+        state.write_text('{"ok": true}\n', encoding="utf-8")
+        install = self.run_installer(
+            self.install_args(["--history-dir", str(history), "--no-install-cli", "--json"], cli=cli),
+            env=env,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        saved = self.case_dir / "history saved original"
+        history.rename(saved)
+        history.write_text("not a directory\n", encoding="utf-8")
+
+        bad_file = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(bad_file.returncode, 1, bad_file.stdout + bad_file.stderr)
+        doc_file = self.parse_json(bad_file)
+        check = {c["name"]: c for c in doc_file["checks"]}["history_dir"]
+        self.assertFalse(check["ok"])
+        self.assertIn("不是普通目录", check["detail"]["error"])
+        self.assertTrue(history.is_file())
+        self.assertEqual((saved / "sessions.json").read_text(encoding="utf-8"), '{"ok": true}\n')
+
+        history.unlink()
+        missing = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+        doc_missing = self.parse_json(missing)
+        check_missing = {c["name"]: c for c in doc_missing["checks"]}["history_dir"]
+        self.assertTrue(check_missing["ok"], check_missing)
+        self.assertTrue(check_missing["detail"]["enabled"])
+        self.assertFalse(check_missing["detail"]["created"])
+        # doctor is read-only: the service, not doctor/installer, creates it on first use.
+        self.assertFalse(history.exists())
+
+        symlink_supported = True
+        try:
+            history.symlink_to(saved, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            symlink_supported = False
+        if symlink_supported:
+            link_doc = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+            self.assertEqual(link_doc.returncode, 1, link_doc.stdout + link_doc.stderr)
+            check_link = {c["name"]: c for c in self.parse_json(link_doc)["checks"]}["history_dir"]
+            self.assertFalse(check_link["ok"])
+            self.assertIn("符号链接", check_link["detail"]["error"])
+            self.assertTrue(history.is_symlink())
+            history.unlink()
+        if not history.exists():
+            saved.rename(history)
+
+        roots_env = self.base_env({"CB_BATON_ROOTS": str(history)})
+        overlap = self.run_installer(["doctor", *self.path_args(), "--json"], env=roots_env)
+        self.assertEqual(overlap.returncode, 1, overlap.stdout + overlap.stderr)
+        check_overlap = {c["name"]: c for c in self.parse_json(overlap)["checks"]}["history_dir"]
+        self.assertFalse(check_overlap["ok"])
+        self.assertIn("CB_BATON_ROOTS", check_overlap["detail"]["error"])
+        self.assertTrue(history.is_dir())
+        self.assertEqual(state.read_text(encoding="utf-8"), '{"ok": true}\n')
+
+        healthy = self.run_installer(["doctor", *self.path_args(), "--json"], env=env)
+        self.assertEqual(healthy.returncode, 0, healthy.stdout + healthy.stderr)
+        self.assertTrue(self.parse_json(healthy)["ok"])
 
 
 class InstallerDoctorTests(InstallerTestBase):
@@ -1553,6 +1957,57 @@ class InstallerUnitTests(unittest.TestCase):
         self.assertEqual(project["env"]["CB_BATON_APPROVAL"], "native")
         self.assertNotIn("CB_BATON_APPROVAL_CHANNEL", project["env"])
 
+    def test_history_registration_is_opt_in_and_rejects_overlap(self) -> None:
+        common = dict(
+            install_dir=Path("/abs/install dir"),
+            bin_dir=Path("/abs/bin dir"),
+            data_dir=Path("/abs/data dir"),
+            workspace_home=Path("/abs/data dir/workspaces"),
+            codex_config=Path("/abs/codex config/config.toml"),
+            model=installer.DEFAULT_MODEL,
+            approval="native",
+            cli_path=None,
+            python="/abs/python3.11",
+        )
+        default = installer.build_server(installer.Settings(**common))
+        self.assertNotIn("CB_BATON_HISTORY_DIR", default["env"])
+        history = Path("/abs/history state 历史")
+        enabled = installer.build_server(installer.Settings(history_dir=history, **common))
+        self.assertEqual(enabled["env"]["CB_BATON_HISTORY_DIR"], str(history))
+
+        with tempfile.TemporaryDirectory(prefix="cb-baton-history-unit-") as tmp:
+            base = Path(tmp).resolve()
+            workspace = base / "workspace home"
+            workspace.mkdir()
+            install_dir = base / "install dir"
+            install_dir.mkdir()
+            state = base / "history state"
+            state.mkdir()
+            self.assertEqual(
+                installer._validate_history_directory(
+                    str(state), workspace_home=workspace, install_dir=install_dir,
+                ),
+                state.resolve(),
+            )
+            for bad in (
+                workspace,
+                workspace / "child",
+                base,
+                install_dir,
+                install_dir / "child",
+                base / "missing parent" / "state",
+            ):
+                with self.subTest(bad=str(bad)):
+                    with self.assertRaises(installer.InstallError):
+                        installer._validate_history_directory(
+                            str(bad), workspace_home=workspace, install_dir=install_dir,
+                        )
+            roots = [workspace]  # independent sanity check for the roots overlap branch
+            with self.assertRaises(installer.InstallError):
+                installer._validate_history_directory(
+                    str(workspace / "child"), workspace_home=None, roots=roots,
+                )
+
     def test_default_path_mapping_for_macos_and_windows(self) -> None:
         home = "/synthetic/home with space"
         codex_home = "/synthetic/codex home"
@@ -1577,7 +2032,7 @@ class InstallerUnitTests(unittest.TestCase):
     def test_release_version_matches_pyproject(self) -> None:
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(installer.TARGET_VERSION, project["project"]["version"])
-        self.assertEqual(installer.TARGET_VERSION, "0.2.0-beta.3")
+        self.assertEqual(installer.TARGET_VERSION, "0.2.0-beta.4")
         doc = (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
         self.assertIn(installer.TARGET_VERSION, doc)
 

@@ -24,9 +24,9 @@
 }
 ```
 
-- 不保存 `task`、`final_text`、`progress_text`、工具调用、审批、错误消息、run_id 或任何令牌/凭证。
+- `sessions.json` 不保存 `task`、`final_text`、`progress_text`、工具调用、审批、错误消息、run_id 或任何令牌/凭证。
 - 最多保留 **200** 个会话（按最近更新排序淘汰最旧条目）；状态文件最大 **256 KiB**；读取时会过滤字段不合法、`cwd` 非绝对路径或状态非法的条目。
-- 记录时机：run 开始执行（进入运行/等待审批）、完成/失败/取消/超时；以及历史恢复后继续运行时的状态变化。`mode=followup` 排队中的消息、内存 transcript 与显示标题不会写入历史。
+- 记录时机：run 开始执行（进入运行/等待审批）、完成/失败/取消/超时；以及历史恢复后继续运行时的状态变化。`mode=followup` 排队中的消息、内存 transcript 不写入历史。显示标题默认只在内存中保存。配置有效的 `CB_BATON_HISTORY_DIR` 并设置 `CB_BATON_PERSIST_TITLES=1` 后，显式设置的标题会单独保存在本地，按规范路径匹配，会话还需匹配 ID。请勿在标题中填写敏感信息，检查重命名结果的 `memory_only` 确认是否已保存。
 - 写入通过状态目录内的跨进程锁文件串行化，并使用同目录临时文件 + `fsync` + `os.replace` 原子提交，避免多进程丢更新或读到半写文件。
 
 ## 列出历史
@@ -71,3 +71,28 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试覆盖：默认关闭；跨 MCP 进程重启后列出与显式恢复；最小元数据与无内容/凭证泄漏；不同白名单根目录拒绝；cwd 删除拒绝；模型/强度冲突拒绝且不自动重发；忙碌会话跨进程抢占拒绝；后端不支持 `loadSession` 与 `session/load` 失败清理；历史目录配置校验；限量淘汰与多进程并发写入不丢更新。
+
+## 终态任务账本（Beta 4）
+
+启用同一历史目录后，独立的 `.ledger/runs.sqlite3` 保存最近 2048 条终态任务的 ID、目录、完成时间、检查状态、耗时和用量摘要。重启后通过 `cb_call` 查询 `cb_list_runs`、`cb_task_summary`、`cb_usage` 或 `cb_usage_report`；按 run_id 去重，并按当前工作区权限过滤。账本不存聊天正文，`cb_read_session` 仍只读本进程；重启不自动重跑排队任务。
+
+请使用当前用户独占的目录。数据库故障会在 `cb_health` 暴露，派单可继续但可能漏记。取消配置可停用后续记账，已写入的本地数据不会因此删除。
+
+## 中断排查
+
+历史目录已启用时，使用 `cb_call`：
+
+```json
+{"name":"cb_recovery_report","arguments":{"limit":5}}
+```
+
+可使用 `session_id` 缩小范围。默认返回 20 条，上限 100。该调用只读取历史和检查锁，不会启动模型或重放任务。若 `history_enabled=false` 或有 `history_error`，不能将空列表理解为“任务均已完成”。
+
+| category | 下一步 |
+| --- | --- |
+| active_local | 先查当前任务状态、问题或验收结果，不要重复派单。 |
+| locked_by_other_process | 其他进程持锁，可能仍在运行或只是保留会话；不要抢占。 |
+| suspected_interrupted | 历史处于未结束状态且没有检测到锁。先核对文件变化、外部请求及执行结果。 |
+| indeterminate | 证据不足，不推断任务是否完成，也不提供续接参数。 |
+
+仅疑似中断项提供 `resume` 提示。核对后，取提示中的 `session_id` 和 `expected_cwd`，用 `cb_send` 发送一条明确的新指令，例如“只检查现有改动，列出未完成项，不写文件、不运行命令”。续接仍依赖 CLI 的 session/load 和当前目录权限，不恢复旧审批、未发送的队列或原进程的等待状态。不自动重复付款、发布、通知等外部操作。正常结束、主动取消和已有终态的运行请查询 `cb_list_runs`。

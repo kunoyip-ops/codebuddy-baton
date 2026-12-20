@@ -16,6 +16,7 @@ session.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -43,7 +44,9 @@ ALLOWED_STATES = frozenset(
         "idle",
         "queued",
         "running",
+        "running_checks",
         "waiting_approval",
+        "needs_input",
         "completed",
         "failed",
         "cancelled",
@@ -176,39 +179,49 @@ def normalize_entry(raw: Any) -> dict[str, Any] | None:
 
 def _lock_fd(fd: int, *, blocking: bool, timeout_s: float = LOCK_TIMEOUT_S) -> bool:
     deadline = time.monotonic() + max(0.0, timeout_s)
+    # Always use non-blocking OS primitives, even for bounded writers:
+    # flock(LOCK_EX) can otherwise wait forever and LK_LOCK retries internally.
     if os.name == "nt":
-        import msvcrt  # type: ignore[import-not-found]
+        import msvcrt
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+        except OSError as exc:
+            raise HistoryError("无法初始化历史锁") from exc
+    else:
+        import fcntl
 
-        if os.fstat(fd).st_size == 0:
-            os.write(fd, b"\0")
-        while True:
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
-                return True
-            except OSError:
-                if not blocking:
-                    return False
-                if time.monotonic() >= deadline:
-                    raise HistoryError("历史状态锁等待超时")
-                time.sleep(0.02)
-    import fcntl  # type: ignore[import-not-found]
-
-    flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
     while True:
         try:
-            fcntl.flock(fd, flags)
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
-        except BlockingIOError:
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise HistoryError("无法锁定历史状态目录") from exc
             if not blocking:
                 return False
-            if time.monotonic() >= deadline:
-                raise HistoryError("历史状态锁等待超时")
-            time.sleep(0.02)
-        except OSError:
-            if not blocking:
-                return False
-            raise HistoryError("无法锁定历史状态目录")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HistoryError("历史状态锁等待超时") from exc
+            time.sleep(min(0.02, remaining))
+
+
+def _open_lock(path: Path) -> int:
+    if _is_link_or_reparse(path):
+        raise HistoryError("历史锁不允许链接")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise HistoryError("历史锁必须是独立普通文件")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _unlock_fd(fd: int) -> None:
@@ -304,7 +317,7 @@ class HistoryStore:
         fd: int | None = None
         try:
             try:
-                fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                fd = _open_lock(self.lock_path)
             except OSError as exc:
                 raise HistoryError(f"无法打开历史状态锁: {exc.__class__.__name__}")
             _lock_fd(fd, blocking=True)
@@ -472,7 +485,7 @@ class HistoryStore:
         if _is_link_or_reparse(lock_path):
             raise HistoryError("历史会话锁不能是符号链接或 junction")
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fd = _open_lock(lock_path)
         except OSError as exc:
             raise HistoryError(f"无法打开历史会话锁: {exc.__class__.__name__}")
         try:

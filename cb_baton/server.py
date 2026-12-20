@@ -196,7 +196,7 @@ TOOLS: list[dict[str, Any]] = [
 HIDDEN_TOOLS: list[dict[str, Any]] = [
     {
         "name": "cb_list_runs",
-        "description": "列出本进程内存中最近的 run（最新在前），可按 session_id 过滤；limit 默认 10、最大 100。只读。",
+        "description": "列出最近的 run（含启用历史后的终态摘要）（最新在前），可按 session_id 过滤；limit 默认 10、最大 100。只读。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -232,7 +232,7 @@ HIDDEN_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_rename_session",
-        "description": "仅在本进程内存设置会话显示标题，不改 ACP、磁盘或路径。",
+        "description": "设置会话显示标题，默认仅内存，可选本地保存，不改 ACP 或路径。",
         "inputSchema": {
             "type": "object",
             "properties": {"session_id": {"type": "string"}, "title": {"type": "string"}},
@@ -242,7 +242,7 @@ HIDDEN_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_rename_workspace",
-        "description": "仅在本进程内存设置工作区显示标题（workspace_id 或 path 定位），不改目录或路径。",
+        "description": "设置工作区显示标题，默认仅内存，可选本地保存（workspace_id 或 path 定位），不改目录或路径。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -272,31 +272,57 @@ HIDDEN_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cb_usage",
-        "description": "只读内存效率统计（可按 run_id/session_id/workspace_id 过滤）：派单、结果字符数、各终态耗时、工具分类、审批原因、CLI usage 最新快照与费用币种；不累计上下文快照、不记录正文。",
+        "description": "只读效率统计（可按 run_id/session_id/workspace_id 及完成时间过滤）：派单、结果字符数、各终态耗时、工具分类、审批原因、CLI usage 最新快照与费用币种；since/until 为带时区 ISO 时间，按完成时间左闭右开；不累计上下文快照、不记录正文。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
                 "session_id": {"type": "string"},
                 "workspace_id": {"type": "string"},
+                "since": {"type": "string", "description": "带时区 ISO 时间（含该时刻）"},
+                "until": {"type": "string", "description": "带时区 ISO 时间（不含该时刻）"},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "cb_usage_report",
-        "description": "只读内存效率报告：总计并按 session/workspace 分组（口径同 cb_usage，不记录凭证正文）。",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "只读效率报告：总计并按 session/workspace 分组；可按 workspace_id/session_id 及 since/until 完成时间左闭右开过滤；compact=true 仅返回精简总计（含检查通过/失败/未跑、回传减量、派单数）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "since": {"type": "string", "description": "带时区 ISO 时间（含该时刻）"},
+                "until": {"type": "string", "description": "带时区 ISO 时间（不含该时刻）"},
+                "compact": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "cb_task_summary",
-        "description": "只读内存任务摘要：状态、耗时、结果字符数、工具分类、审批原因、usage 快照、无变更证据；不含正文/源码/凭证。",
+        "description": "只读任务摘要：状态、耗时、结果字符数、工具分类、审批原因、usage 快照、无变更证据；since/until 为带时区 ISO 时间，按完成时间左闭右开；不含正文/源码/凭证。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
                 "session_id": {"type": "string"},
                 "workspace_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "since": {"type": "string", "description": "带时区 ISO 时间（含该时刻）"},
+                "until": {"type": "string", "description": "带时区 ISO 时间（不含该时刻）"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cb_recovery_report",
+        "description": "只读恢复发现：仅列出当前授权 cwd 下历史未完成会话（可选 session_id/limit，默认 20、最大 100），分类为本进程活跃/其他进程锁占用/疑似中断/不可判定，并给出小摘要与续接建议；不重放任务、不提交审批/回答、不自动发起新回合、不写正文。续接须人工先核对副作用，再用 cb_send 显式 session_id + expected_cwd。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
             },
             "additionalProperties": False,
@@ -411,7 +437,7 @@ class McpServer:
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "codebuddy-baton", "version": __version__},
-            "instructions": "cb_list_models 查模型/effort；cb_send/cb_dispatch 支持 task/message、effort/reasoning_effort（冲突拒绝，默认 deepseek-v4.1-flash）；忙时 followup 有界排队，interrupt 仅 running 且无审批/问答/检查/排队时确认取消后续发（不回滚），steer 不支持；checks 成功后逐条人工确认（reject 不执行）；team 仅新会话请求 swarm（不保证组队、禁止混用）；interactive=true 启用 baton-question，cb_answer 不能代审批。审批默认 reject；native 仅显式“仅允许一次”；hybrid 仅自动放行 cwd 内安全 txt/md/rst 读取/新建小文本写；CB_BATON_PREAUTH=project（默认 off，仅 hybrid+client）额外放行 cwd 内非敏感源码 Read/新小 Write/唯一精确 Edit/只读 ls/find/head，须与活跃调用严格匹配，git 保持人工。client 渠道人工确认只走活跃 cb_dispatch/cb_wait 的 MCP form elicitation（不弹系统窗、异步有界、失败 fail closed）；checks 同渠道。workspace_id 仅复用同 cwd 且 model/effort/team 一致空闲会话；cb_call 代理 cb_list_runs 等隐藏工具（含 cb_answer、cb_usage、cb_usage_report、cb_task_summary），cb_read_session 等只读内存。cb_dispatch 等待结果（needs_input 提前返回），长任务用 cb_send+cb_wait。效率：delivery=in_place 就地交付（原 cwd 修改/自测、只回变更/证据/阻塞、拒绝即停不重试、不回传源码）；expected_cwd 规范化精确匹配，失败前置拒绝、不扩权/不建目录；同项目同任务活跃/排队防重复；连续审批拒绝（含带 reject 证据的 cancelled）与 completed 无变更证据提醒；MCP 结果层 final_text<=3000、progress_text<=400，抑制长代码/整段源码（truncated/code_suppressed），问答/检查/错误保留；统计仅内存、usage 每 run 仅最新快照，不累计上下文快照、不声称节省比例、不记凭证正文。",
+            "instructions": "cb_list_models 查模型/effort；cb_send/cb_dispatch 支持 task/message、effort/reasoning_effort（冲突拒绝，默认 deepseek-v4.1-flash）；忙时 followup 有界排队，interrupt 仅 running 且无审批/问答/检查/排队时确认取消后续发（不回滚），steer 不支持；checks 外部命令逐条确认（silent/reject 不执行）；项目预授权下可单独请求内置静态检查 builtin:python-syntax、builtin:json、builtin:toml、builtin:conflicts，不执行项目代码；team 仅新会话请求 swarm（不保证组队、禁止混用）；interactive=true 启用 baton-question，cb_answer 不能代审批。审批默认 reject；native 仅显式“仅允许一次”；hybrid 仅自动放行 cwd 内安全 txt/md/rst 读取/新建小文本写；CB_BATON_PREAUTH=project（默认 off，需 hybrid 搭配 client 或 silent）额外放行 cwd 内非敏感源码 Read/新小 Write/唯一精确 Edit/只读 ls/find/head，须与活跃调用严格匹配，git 不自动批准，silent 拒绝未预授权操作且不弹窗。client 渠道人工确认只走活跃 cb_dispatch/cb_wait 的 MCP form elicitation（不弹系统窗、异步有界、失败 fail closed）；checks 同渠道。workspace_id 仅复用同 cwd 且 model/effort/team 一致空闲会话；cb_call 代理 cb_list_runs、cb_recovery_report（只读发现中断，先核对副作用再显式续接）等隐藏工具（含 cb_answer、cb_usage、cb_usage_report、cb_task_summary），cb_read_session 等只读内存。cb_dispatch 等待结果（needs_input 提前返回），长任务用 cb_send+cb_wait。效率：delivery=in_place 就地交付（原 cwd 修改/自测、只回变更/证据/阻塞、拒绝即停不重试、不回传源码）；expected_cwd 规范化精确匹配，失败前置拒绝、不扩权/不建目录；同项目同任务活跃/排队防重复；连续审批拒绝（含带 reject 证据的 cancelled）与 completed 无变更证据提醒；MCP 结果层 final_text<=3000、progress_text<=400，抑制长代码/整段源码（truncated/code_suppressed），问答/检查/错误保留；统计默认内存，启用历史目录时可查询终态摘要、仅汇总显式回合用量，费用快照非账单，不累计上下文快照、不声称节省比例、不记凭证正文。",
         }
 
     def _resolve_client_response(self, msg: dict[str, Any]) -> None:
@@ -816,16 +842,32 @@ class McpServer:
                 run_id=args.get("run_id"),
                 session_id=args.get("session_id"),
                 workspace_id=args.get("workspace_id"),
+                since=args.get("since"),
+                until=args.get("until"),
             )
             return self._tool_payload(self._success(result))
         if name == "cb_usage_report":
-            result = self.manager.usage_report()
+            result = self.manager.usage_report(
+                session_id=args.get("session_id"),
+                workspace_id=args.get("workspace_id"),
+                since=args.get("since"),
+                until=args.get("until"),
+                compact=args.get("compact"),
+            )
             return self._tool_payload(self._success(result))
         if name == "cb_task_summary":
             result = self.manager.task_summary(
                 run_id=args.get("run_id"),
                 session_id=args.get("session_id"),
                 workspace_id=args.get("workspace_id"),
+                limit=args.get("limit"),
+                since=args.get("since"),
+                until=args.get("until"),
+            )
+            return self._tool_payload(self._success(result))
+        if name == "cb_recovery_report":
+            result = self.manager.recovery_report(
+                session_id=args.get("session_id"),
                 limit=args.get("limit"),
             )
             return self._tool_payload(self._success(result))

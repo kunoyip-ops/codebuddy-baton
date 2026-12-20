@@ -27,15 +27,19 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import approval, efficiency, hybrid, interactive
+from . import activity, approval, efficiency, hybrid, interactive, ledger, metering, recovery
 from . import __version__
 from .acp import AcpProcess
 from .config import Config
 from .errors import AcpError, AcpRpcError, AcpTimeout, BatonError
 from .history import HistoryError, HistoryStore, MAX_HISTORY_SESSIONS, MOCK_STATE_DIR_NAME
+from .titles import TitleStore, TitlesError
+from .unattended import SUPPORTED_CHECKS, run_static
+from .ledger import LedgerError, MAX_LEDGER_RUNS, RunLedger
 from .models import run_help, validate_effort_value, validate_model_value
 from .util import clip_middle, one_line
 
@@ -118,6 +122,8 @@ class PendingApproval:
     deadline: float
     allow_option_id: str
     options: list[dict[str, str]]
+
+    request_id: Any = None
 
     def compact_status(self) -> dict[str, Any]:
         return {
@@ -487,6 +493,64 @@ def _iso_utc(ts: float | None) -> str | None:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
+def _usage_utc(ts: float) -> str:
+    # Use the same microsecond precision for live filters and persisted rows.
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _parse_iso_time(value: Any) -> float | None:
+    """Parse a timezone-aware ISO-8601 timestamp into epoch seconds."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    try:
+        return parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _usage_window_bound(value: Any, name: str) -> float | None:
+    if value is None:
+        return None
+    parsed = _parse_iso_time(value)
+    if parsed is None:
+        raise BatonError(
+            "invalid_params", f"{name} 必须是带时区的 ISO 时间字符串"
+        )
+    return parsed
+
+
+def _usage_note(ledger_used: bool) -> str:
+    note = efficiency.USAGE_NOTE
+    if not ledger_used:
+        return note
+    note = note.replace(
+        "仅统计本进程内存中保留的 run；",
+        "统计本进程内存中的 run 和本地运行历史中的终态 run；",
+        1,
+    )
+    return note + " " + ledger.LEDGER_NOTE
+
+
+def _checks_totals(records: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"passed": 0, "failed": 0, "not_run": 0}
+    for record in records:
+        status = record.get("checks_status")
+        if status in counts:
+            counts[status] += 1
+    return counts
+
+
 def _clip_text(text: str, limit: int) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
@@ -595,6 +659,7 @@ class Run:
         self.plan_updates = 0
         self.update_count = 0
         self.usage: dict[str, Any] | None = None
+        self.usage_meter = metering.UsageMeter()
         self.pending_approval: PendingApproval | None = None
         self.tool_details: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
         self.client_context: Any = None
@@ -699,18 +764,21 @@ class Run:
             self._apply_tool_update(kind, update)
             return
         if kind == "usage_update":
-            used = update.get("used")
-            size = update.get("size")
-            if isinstance(used, int) and not isinstance(used, bool) and isinstance(size, int) and not isinstance(size, bool):
-                usage: dict[str, Any] = {"used": used, "size": size}
-                cost = update.get("cost")
-                if isinstance(cost, dict):
-                    amount = cost.get("amount")
-                    currency = cost.get("currency")
-                    if isinstance(amount, (int, float)) and not isinstance(amount, bool) and isinstance(currency, str):
-                        usage["cost"] = {"amount": amount, "currency": one_line(currency, 16)}
-                self.usage = usage
+            view = self.usage_meter.apply_usage_update(update)
+            if view is not None:
+                self.usage = view
             return
+        if kind == "token_usage":
+            view = self.usage_meter.apply_token_usage(update)
+            if view is not None:
+                self.usage = view
+            return
+
+    def apply_prompt_result(self, result: Any) -> None:
+        """Consume explicit turn usage from a session/prompt response."""
+        view = self.usage_meter.apply_prompt_result(result)
+        if view is not None:
+            self.usage = view
 
     def _apply_tool_update(self, kind: str, update: dict[str, Any]) -> None:
         raw_id = update.get("toolCallId")
@@ -798,9 +866,29 @@ class BatonManager:
         self._history_locks: dict[str, int] = {}
         self._history_runtime_error: str | None = None
         self._history_restore_lock = threading.Lock()
+        self._titles_store = (
+            TitleStore(config.history_dir)
+            if config.persist_titles
+            and config.history_dir is not None
+            and config.history_error is None
+            else None
+        )
+        self._titles_runtime_error: str | None = None
+        self._title_mutation_lock = threading.Lock()
+        self._ledger_store: RunLedger | None = None
+        self._ledger_write_error: str | None = None
+        self._ledger_read_error: str | None = None
+        if config.history_dir is not None and config.history_error is None:
+            try:
+                self._ledger_store = RunLedger(config.history_dir)
+            except Exception as exc:
+                self._ledger_write_error = one_line(
+                    f"运行历史初始化失败: {exc.__class__.__name__}", 200
+                )
         self._workspace_lock = threading.RLock()
         self._workspaces: "OrderedDict[str, dict[str, str]]" = OrderedDict()
         self._workspace_roots: dict[str, Path] = {}
+        self._pending_workspace_titles: dict[str, str] = {}
         for root in config.roots:
             self._register_workspace_locked(root, root.name or str(root))
         self._next_session_seq = 0
@@ -900,6 +988,346 @@ class BatonManager:
             self._log(f"history write failed: {exc.__class__.__name__}")
         else:
             self._history_runtime_error = None
+
+    # ---------------- optional persistent display titles ----------------
+    @staticmethod
+    def _titles_error_message(exc: BaseException, action: str) -> str:
+        if isinstance(exc, TitlesError):
+            detail = one_line(str(exc), 160)
+        else:
+            detail = exc.__class__.__name__
+        return one_line(f"标题{action}失败: {detail}", 200)
+
+    def _set_titles_error(self, exc: BaseException, action: str) -> str:
+        message = self._titles_error_message(exc, action)
+        self._titles_runtime_error = message
+        self._log(f"title store {action} failed: {exc.__class__.__name__}")
+        return message
+
+    def _clear_titles_error(self) -> None:
+        self._titles_runtime_error = None
+
+    def _read_session_title_records(
+        self,
+    ) -> tuple[dict[str, dict[str, str]], str | None]:
+        store = self._titles_store
+        if store is None:
+            return {}, None
+        try:
+            records = store.read_session_titles()
+        except TitlesError as exc:
+            return {}, self._set_titles_error(exc, "读取")
+        except Exception as exc:  # pragma: no cover - defensive
+            return {}, self._set_titles_error(exc, "读取")
+        self._clear_titles_error()
+        out: dict[str, dict[str, str]] = {}
+        for record in records:
+            session_id = record.get("session_id")
+            if isinstance(session_id, str) and session_id not in out:
+                out[session_id] = record
+        return out, None
+
+    def _read_workspace_title_records(self) -> tuple[dict[str, str], str | None]:
+        store = self._titles_store
+        if store is None:
+            return {}, None
+        try:
+            records = store.read_workspace_titles()
+        except TitlesError as exc:
+            return {}, self._set_titles_error(exc, "读取")
+        except Exception as exc:  # pragma: no cover - defensive
+            return {}, self._set_titles_error(exc, "读取")
+        self._clear_titles_error()
+        out: dict[str, str] = {}
+        for record in records:
+            path = record.get("path")
+            title = record.get("title")
+            if isinstance(path, str) and isinstance(title, str) and path not in out:
+                out[path] = title
+        return out, None
+
+    def _authorized_persisted_session_title(
+        self,
+        session_id: str,
+        cwd: str,
+        records: dict[str, dict[str, str]],
+    ) -> str | None:
+        """Return a stored title only for its bound canonical, authorized cwd."""
+        record = records.get(session_id)
+        if record is None or record.get("cwd") != cwd:
+            return None
+        if self._authorized_recovery_cwd(cwd) is None:
+            return None
+        title = record.get("title")
+        return title if isinstance(title, str) else None
+
+    def _restore_persisted_session_title(self, session_id: str, cwd: str) -> str | None:
+        store = self._titles_store
+        if store is None:
+            return None
+        if self._authorized_recovery_cwd(cwd) is None:
+            return None
+        try:
+            title = store.get_session_title(session_id, cwd)
+        except TitlesError as exc:
+            self._set_titles_error(exc, "读取")
+            return None
+        except Exception as exc:  # pragma: no cover - defensive
+            self._set_titles_error(exc, "读取")
+            return None
+        self._clear_titles_error()
+        return title
+
+    def _persist_session_title(
+        self, session_id: str, cwd: str, title: str
+    ) -> str | None:
+        """Persist one explicitly set session title; return error text or None."""
+        store = self._titles_store
+        if store is None:
+            return None
+        if self._authorized_recovery_cwd(cwd) is None:
+            return self._set_titles_error(
+                TitlesError("会话 cwd 当前未授权或不是规范目录"), "写入"
+            )
+        try:
+            store.set_session_title(session_id, cwd, title)
+        except TitlesError as exc:
+            return self._set_titles_error(exc, "写入")
+        except Exception as exc:  # pragma: no cover - defensive
+            return self._set_titles_error(exc, "写入")
+        self._clear_titles_error()
+        return None
+
+    def _persist_workspace_title(self, wid: str, path: str, title: str) -> str | None:
+        """Persist one explicitly set workspace title; return error text or None."""
+        store = self._titles_store
+        if store is None:
+            return None
+        if self._authorized_recovery_cwd(path) is None:
+            with self._workspace_lock:
+                self._pending_workspace_titles[wid] = title
+            return self._set_titles_error(
+                TitlesError("工作区路径当前未授权或不是规范目录"), "写入"
+            )
+        try:
+            store.set_workspace_title(path, title)
+        except TitlesError as exc:
+            with self._workspace_lock:
+                self._pending_workspace_titles[wid] = title
+            return self._set_titles_error(exc, "写入")
+        except Exception as exc:  # pragma: no cover - defensive
+            with self._workspace_lock:
+                self._pending_workspace_titles[wid] = title
+            return self._set_titles_error(exc, "写入")
+        with self._workspace_lock:
+            self._pending_workspace_titles.pop(wid, None)
+        self._clear_titles_error()
+        return None
+
+    # ---------------- optional persistent terminal-run ledger ----------------
+    def _ledger_error(self) -> str | None:
+        return (
+            self._ledger_write_error
+            or self._ledger_read_error
+            or self.config.history_error
+        )
+
+    @staticmethod
+    def _ledger_error_message(exc: BaseException, action: str) -> str:
+        if isinstance(exc, LedgerError):
+            detail = one_line(str(exc), 160)
+        else:
+            detail = exc.__class__.__name__
+        return one_line(f"运行历史{action}失败: {detail}", 200)
+
+    def _set_ledger_write_error(self, exc: BaseException) -> None:
+        self._ledger_write_error = self._ledger_error_message(exc, "写入")
+        self._log(f"ledger write failed: {exc.__class__.__name__}")
+
+    def _set_ledger_read_error(self, exc: BaseException) -> None:
+        self._ledger_read_error = self._ledger_error_message(exc, "读取")
+        self._log(f"ledger read failed: {exc.__class__.__name__}")
+
+    def _record_ledger_run(self, run: Run) -> None:
+        """Persist one terminal run without affecting dispatch on failure."""
+        store = self._ledger_store
+        if store is None or run.state not in TERMINAL_STATES:
+            return
+        try:
+            cwd = run.session.cwd
+            owner = self._workspace_owner(Path(cwd))
+            if owner is None:
+                self._log("ledger write skipped: cwd outside authorized workspaces")
+                return
+            finished_mono = (
+                run.finished_at if run.finished_at is not None else time.monotonic()
+            )
+            record = efficiency.run_record(run, now=finished_mono)
+            if not isinstance(record, dict):
+                raise LedgerError("run_record 返回值不是对象")
+            record = dict(record)
+            # The ledger only follows the authorized workspace mapping of the
+            # current process; stored records are revalidated on every read.
+            record["workspace_id"] = owner[0]
+            record["finished_at"] = _usage_utc(run.finished_wall if run.finished_wall is not None else time.time())
+            record.update(ledger.checks_snapshot(run))
+            record["summary"] = ledger.run_summary(record)
+            finished_ts = (
+                run.finished_wall if run.finished_wall is not None else time.time()
+            )
+            store.upsert(record, finished_ts=finished_ts)
+        except Exception as exc:
+            self._set_ledger_write_error(exc)
+        else:
+            self._ledger_write_error = None
+
+    def _authorized_ledger_record(self, record: Any) -> dict[str, Any] | None:
+        if not isinstance(record, dict):
+            return None
+        cwd = record.get("cwd")
+        if (
+            not isinstance(cwd, str)
+            or not cwd
+            or len(cwd) > 4096
+            or "\x00" in cwd
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cwd)
+            or not os.path.isabs(cwd)
+        ):
+            return None
+        if os.path.normpath(cwd) != cwd:
+            return None
+        path = Path(cwd)
+        if _is_reparse_or_symlink(path):
+            return None
+        if os.path.lexists(path):
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
+                return None
+            if str(resolved) != cwd or not path.is_dir():
+                return None
+        owner = self._workspace_owner(path)
+        if owner is None:
+            return None
+        root = owner[1]
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return None
+        cursor = root
+        if _is_reparse_or_symlink(cursor):
+            return None
+        for part in relative.parts:
+            cursor = cursor / part
+            if _is_reparse_or_symlink(cursor):
+                return None
+        run_id = record.get("run_id")
+        session_id = record.get("session_id")
+        state = record.get("state")
+        if not isinstance(run_id, str) or not run_id:
+            return None
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        if not isinstance(state, str) or state not in TERMINAL_STATES:
+            return None
+        out = dict(record)
+        out["workspace_id"] = owner[0]
+        return out
+
+    def _authorized_recovery_cwd(self, cwd: Any) -> tuple[str, Path] | None:
+        """Revalidate one historical cwd against the current whitelist.
+
+        Mirrors the strict cwd rules used for history restore and ledger reads:
+        no normalization drift, no symlink/junction path components, an
+        existing directory under a currently registered workspace root.
+        """
+        if (
+            not isinstance(cwd, str)
+            or not cwd
+            or len(cwd) > 4096
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cwd)
+            or not os.path.isabs(cwd)
+        ):
+            return None
+        if os.path.normpath(cwd) != cwd:
+            return None
+        path = Path(cwd)
+        if _is_reparse_or_symlink(path):
+            return None
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            return None
+        if str(resolved) != cwd:
+            return None
+        owner = self._workspace_owner(path)
+        if owner is None:
+            return None
+        root = owner[1]
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return None
+        cursor = root
+        if _is_reparse_or_symlink(cursor):
+            return None
+        for part in relative.parts:
+            cursor = cursor / part
+            if _is_reparse_or_symlink(cursor):
+                return None
+        return owner
+
+    def _load_ledger_records(self) -> tuple[list[dict[str, Any]], bool, str | None]:
+        """Read authorized ledger records newest-first; never raise."""
+        store = self._ledger_store
+        if store is None:
+            return [], False, self._ledger_error()
+        try:
+            self._discover_workspace_home()
+        except Exception:
+            pass
+        try:
+            raw = store.list_records()
+        except Exception as exc:
+            self._set_ledger_read_error(exc)
+            return [], False, self._ledger_error()
+        authorized: list[dict[str, Any]] = []
+        for record in raw:
+            checked = self._authorized_ledger_record(record)
+            if checked is not None:
+                authorized.append(checked)
+        self._ledger_read_error = None
+        return authorized, True, self._ledger_error()
+
+    def _ledger_payload_fields(
+        self, error: str | None, *, ledger_retained: int | None = None
+    ) -> dict[str, Any]:
+        if self._ledger_store is None and error is None:
+            return {}
+        out: dict[str, Any] = {
+            "ledger_enabled": self._ledger_store is not None,
+            "ledger_error": error,
+        }
+        if self._ledger_store is not None:
+            out["max_ledger_runs"] = MAX_LEDGER_RUNS
+        if ledger_retained is not None:
+            out["ledger_retained"] = ledger_retained
+        return out
+
+    def _close_ledger(self) -> None:
+        store = self._ledger_store
+        if store is None:
+            return
+        try:
+            store.close()
+        except Exception as exc:
+            self._set_ledger_write_error(exc)
 
     def _release_history_lock_fd(self, fd: int) -> None:
         try:
@@ -1499,8 +1927,29 @@ class BatonManager:
 
     def list_workspaces(self) -> dict[str, Any]:
         self._discover_workspace_home()
+        persisted_titles, titles_error = self._read_workspace_title_records()
         with self._workspace_lock:
-            return {"workspaces": [dict(item) for item in self._workspaces.values()]}
+            rows: list[dict[str, Any]] = []
+            for wid, item in self._workspaces.items():
+                row = dict(item)
+                path = row.get("path")
+                pending = self._pending_workspace_titles.get(wid)
+                if pending is not None and row.get("title") == pending:
+                    rows.append(row)
+                    continue
+                if isinstance(path, str) and path in persisted_titles:
+                    if self._authorized_recovery_cwd(path) is not None:
+                        row["title"] = persisted_titles[path]
+                rows.append(row)
+        out: dict[str, Any] = {
+            "workspaces": rows,
+            "titles_enabled": self._titles_store is not None,
+        }
+        if titles_error is None and self._titles_runtime_error:
+            titles_error = self._titles_runtime_error
+        if titles_error:
+            out["titles_error"] = titles_error
+        return out
 
     def list_sessions(
         self,
@@ -1535,6 +1984,7 @@ class BatonManager:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 200:
                 raise BatonError("invalid_params", "limit 必须是 1..200 的整数")
             lim = limit
+        persisted_session_titles, titles_error = self._read_session_title_records()
         with self.lock:
             rows: list[tuple[float, int, dict[str, Any], Session]] = []
             for session in self._sessions.values():
@@ -1548,11 +1998,18 @@ class BatonManager:
                 last = active
                 if last is None and session.last_run_id is not None:
                     last = self._runs.get(session.last_run_id)
+                effective_title = session.title
+                if effective_title is None:
+                    effective_title = self._authorized_persisted_session_title(
+                        session.session_id, session.cwd, persisted_session_titles
+                    )
+                    if effective_title is not None:
+                        session.title = effective_title
                 row: dict[str, Any] = {
                     "session_id": session.session_id,
                     "workspace_id": session.workspace_id,
                     "cwd": session.cwd,
-                    "title": session.title,
+                    "title": effective_title,
                     "busy": active is not None or session.setup_lock.locked(),
                     "active_run_id": active.run_id if active is not None else None,
                     "last_run_id": last.run_id if last is not None else None,
@@ -1560,7 +2017,7 @@ class BatonManager:
                 }
                 if needle is not None:
                     haystack = " ".join(
-                        [session.title or "", session.cwd, session.session_id]
+                        [effective_title or "", session.cwd, session.session_id]
                     ).casefold()
                     if needle not in haystack:
                         continue
@@ -1568,7 +2025,15 @@ class BatonManager:
             rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
             memory_rows = [(row, session) for _, _, row, session in rows[:lim]]
         if not include_history:
-            return {"sessions": [row for row, _session in memory_rows]}
+            out: dict[str, Any] = {
+                "sessions": [row for row, _session in memory_rows],
+                "titles_enabled": self._titles_store is not None,
+            }
+            if titles_error is None and self._titles_runtime_error:
+                titles_error = self._titles_runtime_error
+            if titles_error:
+                out["titles_error"] = titles_error
+            return out
 
         memory_out: list[dict[str, Any]] = []
         memory_sids: set[str] = set()
@@ -1605,12 +2070,17 @@ class BatonManager:
         for entry in history_entries:
             owner = self._workspace_owner(Path(entry["cwd"]))
             entry_ws = owner[0] if owner is not None else None
+            persisted_title = self._authorized_persisted_session_title(
+                entry["session_id"], entry["cwd"], persisted_session_titles
+            )
             if ws_id is not None and entry_ws != ws_id:
                 continue
             if resolved_cwd is not None and entry["cwd"] != resolved_cwd:
                 continue
             if needle is not None:
-                haystack = " ".join([entry["cwd"], entry["session_id"]]).casefold()
+                haystack = " ".join(
+                    [entry["cwd"], entry["session_id"], persisted_title or ""]
+                ).casefold()
                 if needle not in haystack:
                     continue
             in_memory = entry["session_id"] in memory_sids
@@ -1630,7 +2100,7 @@ class BatonManager:
                     "session_id": entry["session_id"],
                     "workspace_id": entry_ws,
                     "cwd": entry["cwd"],
-                    "title": None,
+                    "title": persisted_title,
                     "model": entry["model"],
                     "effort": entry["effort"],
                     "last_state": entry["last_state"],
@@ -1652,11 +2122,142 @@ class BatonManager:
             "sessions": union[:lim],
             "history": history_out[:lim],
             "history_enabled": self._history_store is not None,
+            "titles_enabled": self._titles_store is not None,
         }
         if self.config.history_dir is not None:
             out["history_dir"] = str(self.config.history_dir)
         if history_error:
             out["history_error"] = history_error
+        if titles_error is None and self._titles_runtime_error:
+            titles_error = self._titles_runtime_error
+        if titles_error:
+            out["titles_error"] = titles_error
+        return out
+
+    def recovery_report(
+        self, session_id: Any = None, limit: Any = None
+    ) -> dict[str, Any]:
+        """Read-only discovery of unfinished historical sessions.
+
+        Only metadata from sessions.json is read: no ACP call, no session
+        restore, no prompt/approval/answer, no transcript write.  Every entry
+        is filtered through the current cwd whitelist before any details are
+        returned, and lock probes never create or modify lock files.
+        """
+        sid_filter, lim = recovery.validate_recovery_args(session_id, limit)
+        try:
+            self._discover_workspace_home()
+        except Exception:
+            pass
+        category_counts = {key: 0 for key in recovery.CATEGORY_ORDER}
+        out: dict[str, Any] = {
+            "read_only": True,
+            "auto_resume": False,
+            "scope": "current_authorized_cwds",
+            "filters": {"session_filtered": sid_filter is not None, "limit": lim},
+            "history_enabled": self._history_store is not None,
+            "sessions": [],
+            "summary": {},
+            "counts": {
+                "history_entries": 0,
+                "skipped_terminal": 0,
+                "skipped_unauthorized": 0,
+            },
+            "total_matched": 0,
+            "returned": 0,
+            "guidance": recovery.guidance(),
+        }
+        store = self._history_store
+        if store is None:
+            err = self.config.history_error or self._history_runtime_error
+            if err:
+                out["history_error"] = one_line(err, 200)
+            out["summary"] = {**category_counts, "matched": 0, "returned": 0}
+            return out
+        try:
+            entries = store.list_entries()
+        except HistoryError as exc:
+            out["history_error"] = one_line(str(exc), 200)
+            out["summary"] = {**category_counts, "matched": 0, "returned": 0}
+            return out
+        except Exception as exc:  # pragma: no cover - defensive
+            out["history_error"] = one_line(
+                f"历史读取失败: {exc.__class__.__name__}", 200
+            )
+            out["summary"] = {**category_counts, "matched": 0, "returned": 0}
+            return out
+        out["counts"]["history_entries"] = len(entries)
+        with self.lock:
+            local_active: dict[str, bool] = {}
+            for session in self._sessions.values():
+                active = session.active_run
+                active_now = active is not None and active.state not in TERMINAL_STATES
+                local_active[session.session_id] = bool(
+                    active_now or session.queue or session.setup_lock.locked()
+                )
+            local_locks = set(self._history_locks)
+
+        matched: list[dict[str, Any]] = []
+        for entry in entries:
+            if sid_filter is not None and entry["session_id"] != sid_filter:
+                continue
+            last_state = entry["last_state"]
+            if last_state in TERMINAL_STATES:
+                out["counts"]["skipped_terminal"] += 1
+                continue
+            owner = self._authorized_recovery_cwd(entry["cwd"])
+            if owner is None:
+                # Unauthorized or currently unverifiable cwd: drop all details.
+                out["counts"]["skipped_unauthorized"] += 1
+                continue
+            sid = entry["session_id"]
+            in_memory = sid in local_active
+            active_here = bool(local_active.get(sid, False))
+            local_lock_held = sid in local_locks
+            if in_memory or local_lock_held:
+                lock_probe = "unknown"
+            else:
+                lock_probe = recovery.probe_session_lock(store, sid)
+            category, reason = recovery.classify_recovery_entry(
+                last_state,
+                in_memory=in_memory,
+                local_active=active_here,
+                local_lock_held=local_lock_held,
+                lock_probe=lock_probe,
+            )
+            category_counts[category] += 1
+            matched.append(
+                {
+                    "session_id": sid,
+                    "cwd": entry["cwd"],
+                    "workspace_id": owner[0],
+                    "model": entry["model"],
+                    "effort": entry["effort"],
+                    "last_state": last_state,
+                    "category": category,
+                    "category_label": recovery.CATEGORY_LABELS[category],
+                    "reason": reason,
+                    "summary": recovery.summarize_recovery(
+                        last_state, category, reason
+                    ),
+                    "suggestion": recovery.suggestion_for(category, last_state),
+                    "resume": {
+                        "via": "cb_send",
+                        "session_id": sid,
+                        "expected_cwd": entry["cwd"],
+                        "explicit_only": True,
+                        "verify_side_effects_first": True,
+                    } if category == recovery.SUSPECTED_INTERRUPTED else None,
+                }
+            )
+        out["total_matched"] = len(matched)
+        out["returned"] = min(len(matched), lim)
+        out["sessions"] = matched[:lim]
+        out["summary"] = {
+            **category_counts,
+            "matched": len(matched),
+            "returned": out["returned"],
+        }
         return out
 
     def _create_new_session(
@@ -1890,6 +2491,9 @@ class BatonManager:
                 effort=effective_effort,
                 last_state=entry["last_state"],
                 team=effective_team,
+            )
+            session.title = self._restore_persisted_session_title(
+                session_id, stored_cwd
             )
             session.setup_lock.acquire()
             lock_held = True
@@ -2353,6 +2957,7 @@ class BatonManager:
                 tool_call_id=details["tool_call_id"],
             )
             pending = PendingApproval(
+                request_id=request_id_raw,
                 approval_id="appr_" + uuid.uuid4().hex[:12],
                 tool_call_id=details["tool_call_id"],
                 title=details["operation"],
@@ -2469,7 +3074,9 @@ class BatonManager:
         with self.lock:
             invalid_reason: str | None = None
             if run.state in TERMINAL_STATES:
-                invalid_reason = "expired"
+                # The finalizer has already accounted for the outstanding request.
+                # Never let a late dialog overwrite a subsequent turn's state.
+                return {"outcome": {"outcome": "cancelled"}}
             elif run.cancel_requested:
                 invalid_reason = "cancelled"
             elif run.timeout_requested:
@@ -2769,6 +3376,7 @@ class BatonManager:
         run.finished_wall = time.time()
         run.error_code = error_code
         run.error_message = one_line(message, 500)
+        self._record_ledger_run(run)
         run.event.set()
         self.cond.notify_all()
 
@@ -2924,6 +3532,11 @@ class BatonManager:
         acp_prompt = task
         if run.delivery == efficiency.DELIVERY_IN_PLACE and not continuation:
             acp_prompt = acp_prompt.rstrip() + "\n" + efficiency.IN_PLACE_INSTRUCTIONS
+        if not continuation and run.checks and run.checks[0].startswith("builtin:"):
+            acp_prompt += (
+                "\n静态验收由 Baton 在本轮结束后执行：" + ", ".join(run.checks)
+                + "。本轮不要为自测启动命令、执行项目代码或声称验收通过；只报告实际完成的操作。"
+            )
         if run.interactive:
             acp_prompt = interactive.build_task_prompt(
                 acp_prompt, max_json_chars=self.config.max_question_chars
@@ -2991,6 +3604,7 @@ class BatonManager:
         run_checks = False
         with self.lock:
             run.prompt_inflight = False
+            run.apply_prompt_result(result)
             if run.state in TERMINAL_STATES:
                 return
             run.stop_reason = stop_reason
@@ -3376,6 +3990,16 @@ class BatonManager:
     def _parse_checks_arg(self, value: Any) -> list[str]:
         if value is None:
             return []
+        # Keep built-ins separate from the executable command allowlist.
+        if type(value) is list and any(
+            type(item) is str and item.startswith("builtin:") for item in value
+        ):
+            if (len(value) > len(SUPPORTED_CHECKS) or any(
+                type(item) is not str or item not in SUPPORTED_CHECKS
+                for item in value
+            ) or len(set(value)) != len(value)):
+                raise BatonError("invalid_checks", "仅支持已知静态检查，不可重复或与外部命令混用")
+            return list(value)
         module = self._checks_module()
         try:
             parsed = module.parse_checks(value)
@@ -3399,7 +4023,25 @@ class BatonManager:
         results: list[dict[str, Any]] | None = None
         error: tuple[str, str] | None = None
         denied = False
-        if channel == "silent" or mode not in ("native", "hybrid"):
+        if (commands and all(cmd in SUPPORTED_CHECKS for cmd in commands)
+                and mode == "hybrid" and channel in ("client", "silent")
+                and self.config.preauth == "project"):
+            results = []
+            try:
+                for command in commands:
+                    if not self._run_still_active_for_checks(run):
+                        break
+                    result = run_static(command, cwd, cancel_event)
+                    results.append(result)
+                    if result.get("ok") is not True:
+                        break
+            except Exception:
+                error = ("checks_error", "内置静态检查中止；未执行项目代码")
+        elif any(cmd.startswith("builtin:") for cmd in commands):
+            denied = True
+            results = [dict(command=cmd, ok=False, executed=False,
+                            reason="project_preauth_required") for cmd in commands]
+        elif channel == "silent" or mode not in ("native", "hybrid"):
             denied = True
             results = [
                 {
@@ -3542,7 +4184,7 @@ class BatonManager:
                     run,
                     "failed",
                     "checks_not_authorized",
-                    "检查命令未获得逐条原生人工确认，未执行或已中止",
+                    "检查未获授权；内置检查需要项目预授权，外部命令需要逐条确认",
                     stop_reason=run.stop_reason,
                 )
                 return
@@ -3612,6 +4254,17 @@ class BatonManager:
             was_active = session.active_run is run
             if was_active:
                 self._signal_pending_approval_locked(run)
+                pending = run.pending_approval
+                if pending is not None:
+                    # ACP cancellation can finish before the dialog thread returns.
+                    run.approvals.append(ApprovalRecord(
+                        request_id=pending.request_id, session_id=session.session_id,
+                        tool_call_id=pending.tool_call_id, title=pending.title,
+                        kind=None, name=None, options=pending.options,
+                        decision="cancelled", option_id=None, target=pending.target,
+                        reason="cancelled" if run.cancel_requested else "expired",
+                    ))
+                    run.approval_rejected = True
                 run.pending_approval = None
             run.state = state
             run.finished_at = time.monotonic()
@@ -3653,6 +4306,7 @@ class BatonManager:
                         "queue_cancelled",
                         f"前置任务未成功完成（{state}），排队任务已取消，不会自动执行",
                     )
+            self._record_ledger_run(run)
             run.event.set()
             self.cond.notify_all()
             self._prune_locked()
@@ -4549,11 +5203,12 @@ class BatonManager:
             if len(run.approvals) > 1:
                 out["approval_count"] = len(run.approvals)
         if run.usage is not None:
-            out["usage"] = dict(run.usage)
+            out["usage"] = {k: v for k, v in run.usage.items() if k != "metering"}
         if run.checks_results is not None:
             out["checks"] = [dict(item) for item in run.checks_results]
             out["checks_ok"] = bool(
-                run.checks_results and all(item.get("ok") is True for item in run.checks_results)
+                run.checks_results and len(run.checks_results) == len(run.checks)
+                and all(item.get("ok") is True for item in run.checks_results)
             )
         elif run.checks:
             out["checks_requested"] = list(run.checks)
@@ -4573,39 +5228,117 @@ class BatonManager:
         run_id: Any = None,
         session_id: Any = None,
         workspace_id: Any = None,
-    ) -> tuple[dict[str, str], list[dict[str, Any]]]:
+        since: Any = None,
+        until: Any = None,
+    ) -> tuple[
+        dict[str, str],
+        list[dict[str, Any]],
+        int,
+        bool,
+        dict[str, Any],
+    ]:
         filters = efficiency.validate_usage_filter(run_id, session_id, workspace_id)
+        since_ts = _usage_window_bound(since, "since")
+        until_ts = _usage_window_bound(until, "until")
+        if since_ts is not None and until_ts is not None and since_ts >= until_ts:
+            raise BatonError("invalid_params", "since 必须早于 until")
+        if since is not None:
+            filters["since"] = since
+        if until is not None:
+            filters["until"] = until
+        windowed = since_ts is not None or until_ts is not None
         now = time.monotonic()
-        records: list[dict[str, Any]] = []
+        memory_records: list[dict[str, Any]] = []
+        memory_ids: set[str] = set()
         for run in self._runs.values():
+            memory_ids.add(run.run_id)
             if "run_id" in filters and run.run_id != filters["run_id"]:
                 continue
             if "session_id" in filters and run.session.session_id != filters["session_id"]:
                 continue
             if "workspace_id" in filters and run.session.workspace_id != filters["workspace_id"]:
                 continue
-            records.append(efficiency.run_record(run, now=now))
-        return filters, records
+            if windowed:
+                if run.state not in TERMINAL_STATES or run.finished_wall is None:
+                    continue
+                finished_ts = _parse_iso_time(_usage_utc(run.finished_wall))
+                if finished_ts is None:
+                    continue
+                if since_ts is not None and finished_ts < since_ts:
+                    continue
+                if until_ts is not None and finished_ts >= until_ts:
+                    continue
+            row = efficiency.run_record(run, now=now)
+            if run.state in TERMINAL_STATES:
+                row.update(ledger.checks_snapshot(run))
+                row["finished_at"] = _usage_utc(run.finished_wall) if run.finished_wall is not None else None
+                row["summary"] = ledger.run_summary(row)
+            memory_records.append(row)
+
+        ledger_records, ledger_read_ok, ledger_error = self._load_ledger_records()
+        ledger_only: list[dict[str, Any]] = []
+        if ledger_read_ok:
+            for record in ledger_records:
+                rid = record.get("run_id")
+                if not isinstance(rid, str) or rid in memory_ids:
+                    continue
+                if "run_id" in filters and rid != filters["run_id"]:
+                    continue
+                if "session_id" in filters and record.get("session_id") != filters["session_id"]:
+                    continue
+                if "workspace_id" in filters and record.get("workspace_id") != filters["workspace_id"]:
+                    continue
+                if windowed:
+                    finished_ts = _parse_iso_time(record.get("finished_at"))
+                    if finished_ts is None:
+                        continue
+                    if since_ts is not None and finished_ts < since_ts:
+                        continue
+                    if until_ts is not None and finished_ts >= until_ts:
+                        continue
+                ledger_only.append(record)
+        # Keep oldest-first ordering so existing ``reversed(records)`` in
+        # task_summary remains newest-first: memory runs are newer than
+        # ledger-only records (they are either from an earlier process or
+        # have been evicted from the in-memory window).
+        records = list(reversed(ledger_only)) + memory_records
+        ledger_unique = len(
+            {
+                str(record.get("run_id"))
+                for record in ledger_records
+                if str(record.get("run_id")) not in memory_ids
+            }
+        )
+        retained = len(memory_ids) + ledger_unique
+        ledger_used = self._ledger_store is not None and ledger_read_ok
+        meta = self._ledger_payload_fields(
+            ledger_error,
+            ledger_retained=(len(ledger_records) if ledger_read_ok else None),
+        )
+        return filters, records, retained, ledger_used, meta
 
     def _usage_payload(
         self,
         run_id: Any = None,
         session_id: Any = None,
         workspace_id: Any = None,
+        since: Any = None,
+        until: Any = None,
     ) -> dict[str, Any]:
         with self.lock:
-            filters, records = self._select_usage_records_locked(
-                run_id, session_id, workspace_id
+            filters, records, retained, ledger_used, meta = self._select_usage_records_locked(
+                run_id, session_id, workspace_id, since, until
             )
             summary = efficiency.aggregate_records(records)
-            retained = len(self._runs)
+        note = _usage_note(ledger_used)
         out: dict[str, Any] = {
-            "memory_only": True,
+            "memory_only": not ledger_used,
             "filters": filters,
             "retained_runs": retained,
             "max_runs": MAX_RUNS,
-            "note": efficiency.USAGE_NOTE,
+            "note": note,
         }
+        out.update(meta)
         out.update(summary)
         return out
 
@@ -4614,30 +5347,81 @@ class BatonManager:
         run_id: Any = None,
         session_id: Any = None,
         workspace_id: Any = None,
+        since: Any = None,
+        until: Any = None,
     ) -> dict[str, Any]:
-        return self._usage_payload(run_id, session_id, workspace_id)
+        return self._usage_payload(run_id, session_id, workspace_id, since, until)
 
-    def usage_report(self) -> dict[str, Any]:
+    def usage_report(
+        self,
+        session_id: Any = None,
+        workspace_id: Any = None,
+        since: Any = None,
+        until: Any = None,
+        compact: Any = None,
+    ) -> dict[str, Any]:
+        if compact is not None and not isinstance(compact, bool):
+            raise BatonError("invalid_params", "compact 必须是布尔值")
         with self.lock:
-            _filters, records = self._select_usage_records_locked()
+            filters, records, retained, ledger_used, meta = self._select_usage_records_locked(
+                None, session_id, workspace_id, since, until
+            )
             totals = efficiency.aggregate_records(records)
-            by_session: dict[str, list[dict[str, Any]]] = {}
-            by_workspace: dict[str, list[dict[str, Any]]] = {}
-            session_meta: dict[str, dict[str, str]] = {}
-            for record in records:
-                sid = str(record["session_id"])
-                wid = str(record["workspace_id"])
-                by_session.setdefault(sid, []).append(record)
-                by_workspace.setdefault(wid, []).append(record)
-                session_meta.setdefault(
-                    sid,
-                    {
-                        "session_id": sid,
-                        "workspace_id": wid,
-                        "cwd": str(record["cwd"]),
-                    },
-                )
-            retained = len(self._runs)
+        note = _usage_note(ledger_used)
+        if compact is True:
+            checks = _checks_totals(records)
+            measured = totals["usage_metering"]
+            costs = measured["cost_snapshots"]
+            compact_totals = {
+                "turn_usage": {
+                    key: measured["turn_usage"][key]
+                    for key in ("reported_runs", "runs_without_reported_turn_usage",
+                                "field_totals", "field_report_counts")
+                },
+                "cost_snapshots": {
+                    "count": len(costs["items"]), "currencies": costs["currencies"],
+                    "is_bill": False,
+                },
+                "dispatches": totals["dispatches"],
+                "state_counts": totals["state_counts"],
+                "result_chars": totals["result_chars"],
+                "checks_passed": checks["passed"],
+                "checks_failed": checks["failed"],
+                "checks_not_run": checks["not_run"],
+                "checks": {
+                    "passed": checks["passed"],
+                    "failed": checks["failed"],
+                    "not_run": checks["not_run"],
+                },
+                "delivery_metrics": totals["delivery_metrics"],
+            }
+            out: dict[str, Any] = {
+                "memory_only": not ledger_used,
+                "filters": filters,
+                "retained_runs": retained,
+                "max_runs": MAX_RUNS,
+                "note": note,
+                "compact": True,
+                "totals": compact_totals,
+            }
+            out.update(meta)
+            return out
+        by_session: dict[str, list[dict[str, Any]]] = {}
+        by_workspace: dict[str, list[dict[str, Any]]] = {}
+        session_meta: dict[str, dict[str, str]] = {}
+        for record in records:
+            sid = str(record["session_id"])
+            wid = str(record["workspace_id"])
+            by_session.setdefault(sid, []).append(record)
+            by_workspace.setdefault(wid, []).append(record)
+            session_meta.setdefault(
+                sid,
+                {
+                    "session_id": sid,
+                    "workspace_id": wid,
+                    "cwd": str(record["cwd"]),
+                },
+            )
         session_rows: list[dict[str, Any]] = []
         for sid in sorted(by_session):
             row: dict[str, Any] = dict(session_meta[sid])
@@ -4652,16 +5436,18 @@ class BatonManager:
             }
             row.update(efficiency.aggregate_records(rows))
             workspace_rows.append(row)
-        return {
-            "memory_only": True,
-            "filters": {},
+        out: dict[str, Any] = {
+            "memory_only": not ledger_used,
+            "filters": filters,
             "retained_runs": retained,
             "max_runs": MAX_RUNS,
-            "note": efficiency.USAGE_NOTE,
+            "note": note,
             "totals": totals,
             "by_session": session_rows,
             "by_workspace": workspace_rows,
         }
+        out.update(meta)
+        return out
 
     def task_summary(
         self,
@@ -4669,17 +5455,18 @@ class BatonManager:
         session_id: Any = None,
         workspace_id: Any = None,
         limit: Any = None,
+        since: Any = None,
+        until: Any = None,
     ) -> dict[str, Any]:
         lim = efficiency.validate_summary_limit(limit)
         with self.lock:
-            filters, records = self._select_usage_records_locked(
-                run_id, session_id, workspace_id
+            filters, records, retained, ledger_used, meta = self._select_usage_records_locked(
+                run_id, session_id, workspace_id, since, until
             )
             total_matched = len(records)
             selected = list(reversed(records))[:lim]
-            retained = len(self._runs)
-        return {
-            "memory_only": True,
+        out: dict[str, Any] = {
+            "memory_only": not ledger_used,
             "filters": filters,
             "retained_runs": retained,
             "max_runs": MAX_RUNS,
@@ -4687,6 +5474,8 @@ class BatonManager:
             "returned": len(selected),
             "tasks": selected,
         }
+        out.update(meta)
+        return out
 
     # ---------------- memory readback / queued updates / display titles ----------------
     def update_queued(
@@ -4784,7 +5573,47 @@ class BatonManager:
                         "message": run.error_message or run.error_code,
                     }
                 rows.append(row)
-        return {"runs": rows}
+        ledger_records, ledger_read_ok, ledger_error = self._load_ledger_records()
+        merged = list(rows)
+        seen_ids = {row["run_id"] for row in merged}
+        if ledger_read_ok:
+            for record in ledger_records:
+                if len(merged) >= lim:
+                    break
+                if session_id is not None and record.get("session_id") != session_id:
+                    continue
+                rid = record.get("run_id")
+                if not isinstance(rid, str) or rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+                summary = record.get("summary")
+                merged.append(
+                    {
+                        "run_id": rid,
+                        "session_id": record.get("session_id"),
+                        "state": record.get("state"),
+                        "finished_at": record.get("finished_at"),
+                        "elapsed_ms": record.get("elapsed_ms"),
+                        "result_chars": record.get("result_chars"),
+                        "checks_status": record.get("checks_status"),
+                        "checks_ok": record.get("checks_ok"),
+                        "summary": (
+                            dict(summary)
+                            if isinstance(summary, dict)
+                            else ledger.run_summary(record)
+                        ),
+                        "historical": True,
+                        "source": "ledger",
+                    }
+                )
+        out: dict[str, Any] = {"runs": merged[:lim]}
+        out.update(
+            self._ledger_payload_fields(
+                ledger_error,
+                ledger_retained=(len(ledger_records) if ledger_read_ok else None),
+            )
+        )
+        return out
 
     def read_session(self, session_id: Any, last: Any = None) -> dict[str, Any]:
         if not isinstance(session_id, str) or not session_id:
@@ -4986,6 +5815,11 @@ class BatonManager:
                 "team_requested": session.team,
                 "team_guaranteed": False,
             }
+            observed = active or self._runs.get(session.last_run_id)
+            if observed is not None and observed.session is session:
+                evidence = activity.delegation(observed)
+                if session.team or evidence["observed_calls"]:
+                    out["delegation"] = evidence
             if session.team:
                 out["team_note"] = (
                     "仅请求新 ACP 会话使用官方 --swarm --subagent-permission-mode default；"
@@ -4999,15 +5833,28 @@ class BatonManager:
         if not isinstance(session_id, str) or not session_id:
             raise BatonError("invalid_params", "session_id 必须是非空字符串")
         new_title = _validate_display_title(title)
-        with self.lock:
-            session = self._sessions.get(session_id)
-            if session is None:
-                raise BatonError(
-                    "session_not_found",
-                    f"未找到本进程内存中的会话: {session_id}（重命名仅支持内存中的会话）",
-                )
-            session.title = new_title
-        return {"session_id": session_id, "title": new_title, "memory_only": True}
+        with self._title_mutation_lock:
+            with self.lock:
+                session = self._sessions.get(session_id)
+                if session is None:
+                    raise BatonError(
+                        "session_not_found",
+                        f"未找到本进程内存中的会话: {session_id}（重命名仅支持内存中的会话）",
+                    )
+                session.title = new_title
+                session_cwd = session.cwd
+            titles_error = self._persist_session_title(
+                session_id, session_cwd, new_title
+            )
+            out: dict[str, Any] = {
+                "session_id": session_id,
+                "title": new_title,
+                "memory_only": titles_error is not None
+                or self._titles_store is None,
+            }
+            if titles_error:
+                out["titles_error"] = titles_error
+            return out
 
     def rename_workspace(
         self, title: Any = None, workspace_id: Any = None, path: Any = None
@@ -5038,19 +5885,32 @@ class BatonManager:
                 raise BatonError("workspace_not_found", f"未找到工作区: {path}")
         else:
             raise BatonError("invalid_params", "需要提供 workspace_id 或 path")
-        with self._workspace_lock:
-            item = self._workspaces.get(wid)
-            if item is None:
-                raise BatonError("workspace_not_found", f"未找到 workspace_id: {wid}")
-            item["title"] = new_title
-            return {
-                "id": wid,
-                "workspace_id": wid,
-                "path": item["path"],
+        with self._title_mutation_lock:
+            with self._workspace_lock:
+                item = self._workspaces.get(wid)
+                if item is None:
+                    raise BatonError(
+                        "workspace_not_found", f"未找到 workspace_id: {wid}"
+                    )
+                item["title"] = new_title
+                workspace_path = item["path"]
+                workspace_name = item["name"]
+                workspace_id = wid
+            titles_error = self._persist_workspace_title(
+                workspace_id, workspace_path, new_title
+            )
+            out: dict[str, Any] = {
+                "id": workspace_id,
+                "workspace_id": workspace_id,
+                "path": workspace_path,
                 "title": new_title,
-                "name": item["name"],
-                "memory_only": True,
+                "name": workspace_name,
+                "memory_only": titles_error is not None
+                or self._titles_store is None,
             }
+            if titles_error:
+                out["titles_error"] = titles_error
+            return out
 
     # ---------------- health / cleanup ----------------
     def _probe_backend(self) -> dict[str, Any]:
@@ -5133,6 +5993,8 @@ class BatonManager:
                 "protocol_version": init.get("protocolVersion"),
                 "agent": agent,
                 "load_session": self._load_supported(init),
+                "acp_capabilities": activity.capabilities(init),
+                "steer_supported": False,
                 "auth_methods": auth_methods,
                 "model_discovery": discovery,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -5175,6 +6037,22 @@ class BatonManager:
             manual_channel = "native"
         else:
             manual_channel = "elicitation_for_active_cb_dispatch_else_native"
+        ledger_retained: int | None = None
+        ledger_error = self._ledger_error()
+        if self._ledger_store is not None:
+            ledger_records, ledger_read_ok, ledger_error = self._load_ledger_records()
+            if ledger_read_ok:
+                ledger_retained = len(ledger_records)
+        ledger_status = {
+            "enabled": self._ledger_store is not None,
+            "configured": (
+                self.config.history_dir is not None
+                or self.config.history_error is not None
+            ),
+            "retained_runs": ledger_retained,
+            "max_runs": MAX_LEDGER_RUNS,
+            "error": ledger_error,
+        }
         result: dict[str, Any] = {
             "ok": False,
             "ready_for_send": False,
@@ -5221,7 +6099,9 @@ class BatonManager:
                     if self.config.history_dir is not None
                     else None
                 ),
-                "error": self.config.history_error or self._history_runtime_error,
+                "error": self.config.history_error
+                or self._history_runtime_error
+                or self._ledger_error(),
                 "max_sessions": MAX_HISTORY_SESSIONS,
             },
             "approval": {
@@ -5317,6 +6197,14 @@ class BatonManager:
                 "max_question_chars": self.config.max_question_chars,
             },
         }
+        if (
+            self.config.history_dir is not None
+            or self.config.history_error is not None
+            or self._ledger_store is not None
+            or self._ledger_error() is not None
+        ):
+            result["history"]["ledger"] = ledger_status
+            result["ledger"] = ledger_status
         if self.config.roots_error:
             result["roots_error"] = self.config.roots_error
         if self.config.errors:
@@ -5468,4 +6356,5 @@ class BatonManager:
         if self._mock_dir is not None and not self._mock_dir_persistent:
             shutil.rmtree(self._mock_dir, ignore_errors=True)
             self._mock_dir = None
+        self._close_ledger()
         self._shutdown_done = True

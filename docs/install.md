@@ -1,4 +1,4 @@
-# 安装、更新与卸载（v0.2.0-beta.3）
+# 安装、更新与卸载（v0.2.0-beta.4）
 
 `codebuddy-baton` 自带跨平台安装器，入口统一为 `scripts/install.py`，支持四个子命令：
 
@@ -117,7 +117,7 @@ python3.11 scripts/install.py install \
 | `--codex-config PATH` | Codex 的 `config.toml` |
 | `--cli PATH` | 指定独立 CodeBuddy Code CLI 的路径（会解析为绝对路径并校验） |
 | `--json` | 输出机器可读 JSON 结果 |
-| `--version`（顶层） | 打印安装器版本（`0.2.0-beta.3`） |
+| `--version`（顶层） | 打印安装器版本（`0.2.0-beta.4`） |
 
 ### 3.1 `install`
 
@@ -229,8 +229,8 @@ python3.11 scripts/install.py doctor [--install-dir PATH] [--cli PATH] [--json]
 {
   "command": "doctor",
   "ok": true,
-  "version": "0.2.0-beta.3",
-  "installed_version": "0.2.0-beta.3",
+  "version": "0.2.0-beta.4",
+  "installed_version": "0.2.0-beta.4",
   "checks": [{"name": "install", "ok": true, "message": "..."}],
   "summary": {"ok": true, "checks": 12, "errors": 0, "warnings": 0},
   "login": {"auth_verified": false, "guidance": "..."},
@@ -386,3 +386,9 @@ python3.11 -B -m unittest discover -s tests -p "test_install.py" -v
 - **安装目录保留未删除**：目录中存在被修改或未识别的文件；查看 `uninstall --json` 的 `conflicts`/`warnings`，确认后使用 `--force`（会先备份被修改文件）。
 - **想完全清除数据**：`uninstall` 后手动删除数据目录（默认 `~/.codebuddy-baton`，其中包含 `workspaces/` 与 `backups/`）。
 - **升级提示 `拒绝降级`**：使用了比现有版本更旧的发布包；确认要降级时加 `--allow-downgrade`。
+
+## Beta 4 历史目录
+
+在新版解压目录运行 `python3 scripts/install.py update --history-dir "/absolute/private/history"`（Windows 用 `py -3`，并改为本机绝对路径）。首次安装也可给 install 脚本传相同参数。父目录必须存在；使用自己独占的目录，与工作区、项目根和安装目录分开。默认关闭。
+
+更新时以当前注册的目录为准。使用 `--no-history` 取消登记，不删除已有文件。两项互斥。运行 `python3 scripts/install.py doctor` 查看目录状态，重启 MCP 生效。详见[历史与本地账本](history.md)。

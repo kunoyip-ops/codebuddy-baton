@@ -66,6 +66,7 @@ class Config:
     max_question_chars: int = 4000
     approval_channel: str = "auto"
     preauth: str = "off"
+    persist_titles: bool = False
 
     @property
     def cli_usable(self) -> bool:
@@ -458,6 +459,11 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     history_dir, history_error = validate_history_dir(
         env.get("CB_BATON_HISTORY_DIR", ""), roots, workspace_home
     )
+    persist_titles = (
+        env.get("CB_BATON_PERSIST_TITLES", "").strip().lower() == "1"
+        and history_dir is not None
+        and history_error is None
+    )
 
     approval_mode = env.get("CB_BATON_APPROVAL", "reject").strip().lower() or "reject"
     if approval_mode not in APPROVAL_MODES:
@@ -538,4 +544,5 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         max_question_chars=max_question_chars,
         approval_channel=approval_channel,
         preauth=preauth,
+        persist_titles=persist_titles,
     )

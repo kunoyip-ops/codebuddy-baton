@@ -138,3 +138,13 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试覆盖：安全 txt/md/rst 读取与新建小文本自动放行、`params._meta`/`toolCall._meta`、隐藏/敏感/凭证/配置/指令/硬链接/符号链接/穿越/额外参数/已有覆盖/大文本/非文档/命令等拒绝转人工、高风险人工 elicitation 允许、空表单/别名/多余键/非布尔值拒绝、拒绝/取消/超时/异常不回退原生弹窗、等待中 `cb_cancel`、`cb_dispatch` 提前超时后已过期表单不得放行、客户端不支持或异步 `cb_send` 回退原生对话框（auto 旧模式）、`client` 渠道下异步审批先于 `cb_wait` 有界等待接管/先 `cb_wait` 后审批、拒绝/空表单/超时/无能力/取消/过期 fail closed 且系统弹窗调用数为 0、多 run 并发防串单、checks 走同渠道或安全拒绝、安装器更新保留渠道设置、`native`/`reject` 旧模式保持不变、健康状态策略及客户端能力（form/旧式 `{}`/url-only）校验；方案D覆盖：默认关闭、仅 hybrid 搭配 client 或 silent 生效、源码 Read/新建 Write/唯一非删除 Edit 正例与配置/启动/安装/指令/隐藏/敏感/链接/硬链接/越界/额外参数/整文件覆盖/删除/重复 old_string/超大负例、`ls/find/head` 安全组合与元字符/注入/裸通配符/危险 flags/越界/软链接负例、Bash 实测 `command+description` 形状与恶意/超长/控制字符/非字符串/额外字段拒绝、Git 保持人工、严格 toolName/rawInput 一致性及 health 字段；`tests/test_approval_size.py` 覆盖真实 `tool_call` + 权限请求结构下 6k~64 KiB 源码 Write（含多字节 UTF-8 与 JSON 转义膨胀）完整保留并单次自动放行、64 KiB 边界与 512 KiB 数据硬上限拒绝、6000 字符展示边界与完整人工展示、缺参/过长/无效/冲突原因码及不泄漏参数、旧模式与历史不一致转人工行为。
+
+## 内置静态检查（Beta 4）
+
+`hybrid` + `project` +（`silent` 或 `client`）允许显式选择 `builtin:python-syntax`、`builtin:json`、`builtin:toml` 和 `builtin:conflicts`，每项最多一次。前三项检查语法，最后一项查找常见源码和配置中的 Git 冲突标记，不依赖 Git、不判断是否有实际变更。只在主任务成功后按指定顺序执行，首项失败即停止；未授权、没有匹配文件或超限不判通过。它们不执行被检查的项目代码。上文逐条人工确认的限制针对外部命令；外部命令不能与内置检查混用。
+
+静态检查要求 POSIX 安全目录描述符；Windows 暂不提供该扫描能力，返回未执行，不会自动降级为执行脚本。Python 使用当前解释器在内存中编译检查，不导入或运行被检查的模块，也不写入字节码文件。检查范围不包含隐藏项、依赖、构建目录、链接或敏感文件；通过意味着扫描范围内语法有效，不代表功能测试通过。
+
+## 隔离验收原型（未开放）
+
+隔离运行器仅作离线模拟验证，未接入 MCP checks。silent 不会因此自动执行项目测试，缺少容器运行时也不会改在宿主执行。

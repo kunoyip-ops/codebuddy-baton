@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0-beta.4 — 静态验收与历史恢复 / Static checks and recovery
+
+### 中文
+
+- 静默验收：项目预授权下可选 Python、JSON、TOML 语法及 Git 冲突标记检查。不执行项目代码，不替代单元测试；外部命令仍需审批。缺少安全目录访问能力时拒绝检查。
+- 历史与恢复：可选 SQLite 终态摘要、跨进程锁、中断排查和显式标题持久化。不会自动重放任务。历史默认关闭，标题另需 CB_BATON_PERSIST_TITLES=1。
+- 精简报告：按时间、会话或工作区筛选，区分回传量、显式回合用量和费用快照。未上报不算零，节省金额需匹配账单。委派事件不代表已成功组队。
+- 升级：解压后运行 `python3 scripts/install.py update`，重启 Codex。可用 `--history-dir` 指定工作区之外的私有绝对路径。无需 Docker 或 Apple Container，实验性容器执行未开放。
+
+### English
+
+- Opt-in project checks for Python, JSON, TOML and merge markers. No project code runs. These require safe directory access and do not replace tests or authorize external commands.
+- Optional SQLite summaries, cross-process locks and interruption reports; no automatic replay. Persist explicit titles separately with CB_BATON_PERSIST_TITLES=1 and history enabled.
+- Filter compact reports by time, session or workspace. Missing turn usage is not zero. Delivery size and cost snapshots are not verified savings. Delegation signals do not prove team creation.
+- Extract the archive, run `python3 scripts/install.py update`, then restart Codex. Optionally pass `--history-dir` with a private absolute path outside workspaces. No container runtime required; experimental runners are not enabled.
+
 ## 0.2.0-beta.3 — 静默审批与原地派单 / Silent approvals and in-place dispatch
 
 ### 中文

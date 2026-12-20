@@ -15,12 +15,12 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 | 修改排队消息 | `dsh_update_queued`：`edit` / `remove` / `steer` | `edit` / `remove`；`steer` 明确拒绝 | 部分支持 |
 | 取消 | 停止会话内回合、子代理、后台作业、提醒并清收件箱 | 停止当前 ACP 回合并放弃桥内排队项；排队项可单独取消 | 桥内等价，范围更小 |
 | 读取会话消息 | `dsh_read_session` 读 Harness 持久会话日志 | `cb_read_session` 读**本进程内存**记录 | 字段近似，来源与持久性不同 |
-| 列出会话 | `dsh_list_sessions {cwd,query,limit,...}` | `cb_list_sessions` 新增 `query`，保留旧过滤 | 已对齐查询语义（title 仅内存） |
-| 列出 runs | `dsh_list_runs`（持久最近 100 条） | `cb_list_runs`（本进程内存，继承 `MAX_RUNS=512` 裁剪） | 字段近似，仅内存 |
+| 列出会话 | `dsh_list_sessions {cwd,query,limit,...}` | `cb_list_sessions` 新增 `query`，保留旧过滤 | 已对齐查询语义（title 可选持久化） |
+| 列出 runs | `dsh_list_runs`（持久最近 100 条） | `cb_list_runs`（可选 SQLite 终态摘要） | 历史不含正文 |
 | 会话活动 | `dsh_session_activity`（回合/子代理/后台作业/提醒） | `cb_session_activity`（仅桥内活动 run、队列、待审批、子进程） | 仅桥可见子集 |
-| 重命名会话/工作区 | 写入 Harness 状态 | `cb_rename_session` / `cb_rename_workspace` **仅本进程内存显示标题** | 语义不同，不改路径/磁盘 |
-| 代理调用 | `dsh_call` 可调用任意 dsh-baton 工具 | `cb_call` 只代理 6 个白名单工具（含 `cb_answer`）；未知名返回目录 | 精简白名单，不执行任意命令 |
-| 审批 | Harness 审批/问答 | 保留 `reject` / `native` / `hybrid` 与 `elicitation`；新增 `CB_BATON_APPROVAL_CHANNEL=client`（默认旧 `auto`）：hybrid/native 人工确认只走关联活跃 `cb_dispatch`/`cb_wait` 的 MCP form elicitation，绝不弹系统框，异步审批有界等待该 run 的 `cb_wait` 接管，低风险文档仍自动放行，command/跨目录仍本人确认，无能力/拒绝/超时/取消/过期 fail closed；新增默认关闭的 `CB_BATON_PREAUTH=project`（仅 hybrid+client）方案D项目预授权：严格匹配当前请求的 toolName/rawInput 后自动单次放行 cwd 内非敏感源码 Read/新建小 Write/唯一精确 Edit 和极小严格只读 ls/find/head 组合，git 保持人工，其余仍交人工；无模型可调用审批工具；`cb_answer` 不能代审批 | 原安全模型不变，新增纯客户端人工渠道与显式 opt-in 预授权 |
+| 重命名会话/工作区 | 写入 Harness 状态 | `cb_rename_session` / `cb_rename_workspace` 默认内存，可选本地持久化 | 不改 ACP 或路径 |
+| 代理调用 | `dsh_call` 可调用任意 dsh-baton 工具 | `cb_call` 只代理 10 个白名单工具（含 `cb_answer`）；未知名返回目录 | 精简白名单，不执行任意命令 |
+| 审批 | Harness 审批/问答 | 保留 `reject` / `native` / `hybrid` 与 `elicitation`；新增 `CB_BATON_APPROVAL_CHANNEL=client`（默认旧 `auto`）：hybrid/native 人工确认只走关联活跃 `cb_dispatch`/`cb_wait` 的 MCP form elicitation，绝不弹系统框，异步审批有界等待该 run 的 `cb_wait` 接管，低风险文档仍自动放行，command/跨目录仍本人确认，无能力/拒绝/超时/取消/过期 fail closed；新增默认关闭的 `CB_BATON_PREAUTH=project`（需 hybrid 搭配 client 或 silent）方案D项目预授权：严格匹配当前请求的 toolName/rawInput 后自动单次放行 cwd 内非敏感源码 Read/新建小 Write/唯一精确 Edit 和极小严格只读 ls/find/head 组合，git 不自动批准，未授权请求由 client 表单确认或 silent 直接拒绝；无模型可调用审批工具；`cb_answer` 不能代审批 | 原安全模型不变，新增纯客户端人工渠道与显式 opt-in 预授权 |
 | `checks` | 运行后自动跑项目检查命令 | `cb_send`/`cb_dispatch` 的 `checks` 接入 `cb_baton.checks` 固定白名单；仅任务成功后执行，每条命令单独原生人工确认（展示命令、cwd 与执行项目任意代码风险），reject 模式不执行，失败/未授权状态明确，取消清理进程树 | 语义近似，安全确认更严格 |
 | `team` | Harness Agent Teams 会话开关 | `team=true` 仅对**新建** ACP 会话追加官方 `--swarm --subagent-permission-mode default`；禁止同一会话混用 team/非 team；返回仅说明“已请求”，不保证实际组队或拆分任务 | 仅请求，不承诺结果 |
 | 结构化问答 | Harness `ask_user_question` / `dsh_answer` | 显式 `interactive=true` 才启用受限 `baton-question` JSON 约定，转为 `needs_input`；`cb_wait`/`cb_status` 返回当前问题；`cb_answer` 只提交当前问题选项或文字并在同一会话继续；限制大小与轮次，过期/取消/串单拒绝 | 协议不同，显式 opt-in |
@@ -84,7 +84,7 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 
 - 参数：`{session_id?, limit?}`；`limit` 默认 10、范围 1..100。
 - 最新创建在前；返回 `run_id`、`session_id`、`state`、`created_at`、`started_at`、`finished_at`、`message_preview`（前 200 字符）；排队项含 `queue_position`；终态含 `final_text`（按 `CB_BATON_MAX_STATUS_CHARS` 限长，超出标 `truncated:true`）；失败/取消含 `error:{code,message}`。
-- 仅本进程内存：继承现有 run 记录裁剪（`MAX_RUNS=512`）；不读盘、不返回 `recent_events` 或审批原始内容。
+- 默认本进程内存（`MAX_RUNS=512`），配置历史目录后合并 SQLite 终态记录、不返回 `recent_events` 或审批原始内容。
 
 ### 4.3 `cb_session_activity`（隐藏工具）
 
@@ -93,15 +93,15 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 
 ### 4.4 `cb_rename_session` 与 `cb_rename_workspace`（隐藏工具）
 
-- `cb_rename_session {session_id, title}`：`title` 去首尾空白、非空、最多 200 字符、不含控制字符；只设置本进程内存中 `Session.title`，不改 ACP、会话日志、磁盘或路径。未知会话 `session_not_found`，非法标题 `invalid_title`。
-- `cb_rename_workspace {title, workspace_id? | path?}`：按 `workspace_id` 或已注册工作区根目录的绝对 `path` 定位（优先 `workspace_id`）；只改内存显示 `title`，不改 `name`、目录、路径或配置文件。返回 `id` / `workspace_id` / `path` / `title` / `name` / `memory_only:true`。未知工作区 `workspace_not_found`。
-- 两者都随进程退出丢失；`cb_list_sessions`、`cb_read_session`、`cb_status` 会显示会话 `title`；`cb_list_workspaces` 显示工作区 `title` 与 `"title"` 默认值（初始等于原名）。
-- `cb_list_sessions {query}`：不区分大小写子串匹配内存会话的 `title`、`cwd`、`session_id`；带 `include_history:true` 时，历史条目只能按 `cwd`/`session_id` 匹配（持久历史不保存标题），命中行 `title` 为 `null`。查询在 `limit` 截断前过滤；`query` 非字符串返回 `invalid_params`。内存行新增 `title` 字段（未命名为 `null`），其余旧字段保留。
+- `cb_rename_session {session_id, title}`：`title` 去首尾空白、非空、最多 200 字符、不含控制字符；设置显示标题，不改 ACP、会话日志或路径。未知会话 `session_not_found`，非法标题 `invalid_title`。
+- `cb_rename_workspace {title, workspace_id? | path?}`：按 `workspace_id` 或已注册工作区根目录的绝对 `path` 定位（优先 `workspace_id`）；只改显示 `title`，不改 `name`、目录、路径或配置文件。返回 `id` / `workspace_id` / `path` / `title` / `name` / `memory_only`。未知工作区 `workspace_not_found`。
+- 默认随进程退出丢失；配置有效历史目录和 `CB_BATON_PERSIST_TITLES=1` 后可跨进程保留显式标题；`cb_list_sessions`、`cb_read_session`、`cb_status` 会显示会话 `title`；`cb_list_workspaces` 显示工作区 `title` 与 `"title"` 默认值（初始等于原名）。
+- `cb_list_sessions {query}`：不区分大小写子串匹配内存会话的 `title`、`cwd`、`session_id`；带 `include_history:true` 时，历史条目可按 `cwd`、`session_id` 和已授权的持久化标题匹配。查询在 `limit` 截断前过滤；`query` 非字符串返回 `invalid_params`。内存行新增 `title` 字段（未命名为 `null`），其余旧字段保留。
 
 ### 4.5 `cb_call`
 
-- 参数：`{name, arguments?}`；只代理以下 6 个隐藏工具，与直接调用走同一实现：`cb_list_runs`、`cb_session_activity`、`cb_update_queued`、`cb_rename_session`、`cb_rename_workspace`、`cb_answer`。
-- 未知名（包括 `cb_health`、`cb_read_session`、`cb_call` 自身等白名单外名称）返回 `unknown_tool`，错误消息附上述 6 个工具的完整目录（`name` / `description` / `inputSchema`），不改变任何状态。
+- 参数：`{name, arguments?}`；只代理以下 10 个隐藏工具，与直接调用走同一实现：`cb_list_runs`、`cb_session_activity`、`cb_update_queued`、`cb_rename_session`、`cb_rename_workspace`、`cb_answer`、`cb_usage`、`cb_usage_report`、`cb_task_summary`、`cb_recovery_report`。
+- 未知名（包括 `cb_health`、`cb_read_session`、`cb_call` 自身等白名单外名称）返回 `unknown_tool`，错误消息附上述 10 个工具的完整目录（`name` / `description` / `inputSchema`），不改变任何状态。
 - 不执行任意 MCP 工具、任意命令或网络操作；不递归调用 `cb_call`。`arguments` 必须是对象（缺省/`null` 视为 `{}`）。
 - 隐藏工具不出现在 `tools/list`，保持主工具目录精简（12 个可见工具、目录长度 < 4200 字符）；但直接 `tools/call` 也可调用同名的隐藏工具（包括 `cb_answer`，与 dsh-baton “Same code as a direct call” 类似）。
 
@@ -221,10 +221,10 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 | 子代理、后台作业、提醒、归档状态、goal 轮次 | 不提供 | ACP 无对应查询/控制协议；`cb_session_activity` 只报桥内信息，不伪造 `activity` 列表。 |
 | `team`（Agent Teams 真实组队保证）、`checks` 自动免确认执行、模型自动匹配/每轮切换模型 | 不提供/不保证 | `team=true` 只请求官方 CLI 参数且不保证结果；checks 只跑固定白名单且每条必须原生人工确认（reject 不执行）；模型/强度/team 保持会话固定，避免错误复用。 |
 | `dsh_read_session` 的持久会话日志回读 | 不对齐 | ACP 无历史读取协议；`cb_read_session` 仅本进程内存记录，重启后为空，恢复历史会话不回放旧消息。 |
-| 队列持久化、跨重启/跨 MCP 进程续队、独立后台 runner | 不支持 | 队列、排队 run、内存 transcript、显示标题均只在当前 MCP 进程内；服务关闭/子进程退出即取消，不落盘。 |
+| 队列持久化、跨重启/跨 MCP 进程续队、独立后台 runner | 不支持 | 队列、排队 run、内存 transcript 均只在当前 MCP 进程内；服务关闭/子进程退出即取消，不落盘。 |
 | Harness 原生收件箱语义（外部在 Harness UI 停止会话、Harness 自己编辑队列） | 不支持 | 队列完全由本桥管理，仅 `cb_update_queued` / `cb_cancel` 操作；不会感知 Harness UI 状态。 |
 | `cb_list_runs` 的 `recent_events`、审批/人工插话/问题等完整 publicRun 字段 | 不提供 | 仅保留桥内精简统计，不返回原始事件流或提示词全文；`final_text` 受限长。 |
-| `cb_rename_session` / `cb_rename_workspace` 写入真实会话/工作区存储 | 不对齐 | 仅内存显示标题，不写 ACP、不写磁盘、不改路径；重启丢失。 |
+| `cb_rename_session` / `cb_rename_workspace` 写入真实会话/工作区存储 | 不对齐 | 仅 Baton 显示标题，可选本地保存，不写 ACP、不改路径。 |
 | `dsh_call` 调用任意 dsh-baton 工具 | 不对齐 | `cb_call` 是 6 项白名单（含 `cb_answer`），未知名称只返回目录；不开放任意工具或命令执行。 |
 | `dsh_create_workspace` / `dsh_list_workspaces` 的 Harness 注册表与归档 | 不对齐 | 保留 `cb_create_workspace` / `cb_list_workspaces` 的本地工作区白名单/管理工作区语义；不接 Harness 注册表。 |
 
@@ -281,7 +281,7 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
 - 更新/取消/等待/状态：`edit` 改文本、`remove` 移除单项不打断后续、`cb_cancel` 排队项单独取消、活动 run/会话取消清空队列并返回 `removed_from_queue`、`cb_wait` 对排队/取消/完成均可用、`cb_session_activity`/`cb_list_runs`/`cb_status` 字段。
 - 有界与停止条件：16 条上限与第 17 条 `queue_full`；前置失败（`[login]`）、审批拒绝（native gate 假对话框）、服务关闭、队列项不执行；被允许的 run 完成后，排队中需要权限的 run 仍会发起新的独立审批对话框（不复用上一条）。
 - 回看与标题：`cb_read_session` 的角色/最终文本/工具名/UTC 时间、`last` 与 2000 字符截断、200 条内存上限逻辑、只读不消耗轮次、仅内存（重启后为 `session_not_found`，显式恢复后只显示新 run）、历史目录不含消息文本和显示标题。
-- 会话/工作区与代理：`cb_list_sessions query` 大小写不敏感匹配 title/cwd/session_id 与 `include_history`、显示标题重启丢失、工作区重命名不改 `name`/`path`、`cb_call` 白名单单项调用、未知名称返回目录且零副作用、非法参数、隐藏工具不出现在 `tools/list` 但可直接调用。
+- 会话/工作区与代理：`cb_list_sessions query` 大小写不敏感匹配 title/cwd/session_id 与 `include_history`、显示标题默认重启丢失、工作区重命名不改 `name`/`path`、`cb_call` 白名单单项调用、未知名称返回目录且零副作用、非法参数、隐藏工具不出现在 `tools/list` 但可直接调用。
 - 新增 `tests/test_features.py`（全部离线 mock / 假原生对话框）：
   - 配置与 team：`spawn_command(team=True)` 精确追加 `--swarm --subagent-permission-mode default`；基础 CLI 参数自带 team flags 被拒绝；team 会话响应 `team_requested`/`team_guaranteed:false`/`team_note`，会话内 `team` 混用被拒，延续/省略沿用模式，mock `[team]` 输出 `TEAM=on/off`。
   - 结构化问答：非 opt-in 不解析；`interactive=true` 输出受限块 -> `needs_input`，`cb_wait`/`cb_status` 返回问题；选项/标签/文字回答同一 run/session 续跑，重复/过期/取消后回答拒绝；无文字权限拒绝；轮次上限失败；非法/超限/多块失败；`cb_answer` 不代替 native 权限审批。通过 `[echo-prompt]` mock 断言初始/排队/中断及回答续跑的实际 `session/prompt` 均含约定且恰好一次，回显示例块不误判，非交互无约定，`cb_read_session` 原始用户记录不被包装污染。
@@ -289,3 +289,7 @@ CodeBuddy Baton 仍是 CodeBuddy ACP 的 stdio MCP 桥，不具备 DeepSeek Harn
   - checks：reject 模式不执行且 `checks_not_authorized`；非法命令在发送前拒绝；native 两条命令各弹一次对话框，消息含命令/cwd/任意代码风险，全部通过 `completed` + `checks_ok`；拒绝不执行；失败检查 `checks_failed` + 退出码/summary；hybrid 仍需人工对话框（拒绝不执行、允许才执行）；失败任务不触发检查对话框。
   - client 审批渠道（`tests/test_features.py::ClientApprovalChannelTests`）：hybrid+client 安全 Read 自动放行且系统弹窗/elicitation 均为 0，command/跨目录必弹 client 表单且系统弹窗为 0；异步 `cb_send` 先到审批在 `cb_status` 可见 `waiting_approval` 并有界等待该 run 的 `cb_wait` 接管成功，无 wait 超时 fail closed 且无后台请求；先 `cb_wait` 后审批直接经活跃 `cb_wait` 形成功；拒绝/空表单/别名/超时/取消/无能力/过期均 `approval_required` 或 `cancelled` 且系统弹窗 0；多 run 并发只等待 A 的 `cb_wait` 不能替 B 确认，`run_ids` 同时审批两份表单独立 id 不串单；checks 经 client 表单逐条确认/无能力或异步无 wait 安全拒绝；`CB_BATON_APPROVAL_CHANNEL` 配置默认值与非法值校验；安装器更新保留手动写入的 `client` 渠道。
 - `tests/test_checks.py` 覆盖 `cb_baton.checks` 本体：固定白名单解析、无 shell 固定 argv、严格 `authorize is True`、逐条确认、失败停止、超时/取消终止进程树、输出有界脱敏与环境隔离。
+
+## Beta 4：委派证据
+
+`cb_health(probe:true)` 的 probe.acp_capabilities 表示握手能力；`cb_session_activity` 的 delegation 仅汇总保留的工具事件。team 请求、能力声明、观察到调用和实际创建子代理不是同一件事。

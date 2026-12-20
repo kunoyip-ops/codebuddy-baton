@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -24,7 +25,7 @@ from typing import Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "package_release.py"
-VERSION = "0.2.0-beta.3"
+VERSION = "0.2.0-beta.4"
 CHECKSUM_FILE = "SHA256SUMS.txt"
 
 
@@ -158,6 +159,8 @@ class ProjectMetadataTests(unittest.TestCase):
         self.assertIn(f'__version__ = "{VERSION}"', package_init)
 
 
+@unittest.skipUnless((REPO_ROOT / ".github" / "workflows").is_dir(),
+                     "This source distribution does not include Actions workflows")
 class WorkflowContractTests(unittest.TestCase):
     def test_ci_covers_macos_windows_and_the_supported_python_floor(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -395,7 +398,7 @@ class ReleasePackagerTests(unittest.TestCase):
         )
         self.assertEqual(artifacts.checksums_path.read_text(encoding="utf-8"), expected_manifest)
         for line in expected_manifest.splitlines():
-            self.assertRegex(line, r"^[0-9a-f]{64}  codebuddy-baton-0\.2\.0-beta\.3\.(?:tar\.gz|zip)$")
+            self.assertRegex(line, r"^[0-9a-f]{64}  codebuddy-baton-" + re.escape(VERSION) + r"\.(?:tar\.gz|zip)$")
 
     def test_build_is_byte_reproducible(self) -> None:
         first_dir = self.tmp / "dist-first"

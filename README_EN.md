@@ -4,7 +4,9 @@
 
 Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact result in the same conversation. Baton bridges MCP and ACP over stdio. It needs no desktop automation or persistent login terminal.
 
-**v0.2.0-beta.3** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
+Beta 4: [opt-in session and workspace titles](docs/history.md) and [usage summaries](docs/efficiency.md) that distinguish reported turn tokens from missing data. Delegation events do not prove a team was created.
+
+**v0.2.0-beta.4** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
 
 For unattended use, install or update with `--approval hybrid --approval-channel silent --preauth project` and restart MCP. Only operations matching project rules are auto-approved. All other permission requests and manual checks are declined without prompts.
 
@@ -21,7 +23,7 @@ Baton lets Codex plan and review while CodeBuddy executes in a separate session.
 ## Install with an agent (copy this prompt)
 
 ```text
-Please fetch v0.2.0-beta.3 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
+Please fetch v0.2.0-beta.4 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
 ```
 
 ## Quick start
@@ -36,12 +38,12 @@ Requires Git and Python 3.11+. Run in an empty directory.
 
 **macOS**
 ```sh
-git clone --depth 1 --branch v0.2.0-beta.3 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+git clone --depth 1 --branch v0.2.0-beta.4 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
 ```
 
 **Windows PowerShell**
 ```powershell
-git clone --depth 1 --branch v0.2.0-beta.3 https://github.com/kunoyip-ops/codebuddy-baton.git
+git clone --depth 1 --branch v0.2.0-beta.4 https://github.com/kunoyip-ops/codebuddy-baton.git
 if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
 ```
 
@@ -82,7 +84,7 @@ The default model is `deepseek-v4.1-flash`. A new session can specify `model` an
 ## Permissions and lifecycle
 
 - In `native` mode, review each permission request the CLI forwards and allow it once if appropriate. Manual configuration defaults to `reject`. Working directory restrictions do not sandbox child processes. Only use trusted projects. Read the [security notes](SECURITY.md).
-- Keep the MCP host running. Workspaces can be rediscovered. In-memory sessions and run records disappear when the server exits. Cancellation cannot undo completed actions.
+- Keep the MCP host running. Workspaces can be rediscovered. Run summaries survive restarts only with a configured history directory. Cancellation cannot undo completed actions.
 - Dispatch, continuation and one-time approval for file writes were tested on macOS arm64 with CodeBuddy Code 2.191.3. Windows native dialogs still need hands-on verification. Other MCP clients have not been tested.
 
 ## Maintenance
@@ -115,16 +117,26 @@ To make CodeBuddy edit and test directly in the current project directory, expli
 
 `in_place` appends a delivery contract: modify and test only in the current cwd, reply only with changes/evidence/blockers; stop on rejection or blockage without retrying or bypassing approval, and do not return full source. Omit it for the unchanged default behavior. With `cb_send`, use the returned `run_id` with `cb_wait`.
 
-Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report`, and `cb_task_summary` (read-only, in-process memory only, nothing persisted). Definitions:
+Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report`, and `cb_task_summary` (read-only; memory by default, with optional persistent run summaries). Definitions:
 
-- Dispatches cover runs retained in memory; result chars counts final text characters (not tokens); durations are bucketed by `completed`/`cancelled`/`timed_out`/`failed`.
+- Dispatches cover retained runs; result chars counts final text characters (not tokens); durations are bucketed by `completed`/`cancelled`/`timed_out`/`failed`.
 - Tool categories use tool `kind`/`name`; approvals keep only `reason`/`decision`, never targets or parameters.
-- Each run keeps only its latest CLI usage snapshot (`used`/`size` and `cost` amount/currency); context snapshots are never accumulated across runs, and no savings ratio is computed or claimed; costs are bucketed by currency.
+- Each run keeps only its latest CLI usage snapshot (`used`/`size` and `cost` amount/currency); context snapshots are never accumulated across runs, and no billing savings are inferred; costs are bucketed by currency.
 - Prompts, result bodies, raw tool payloads, and credentials are never stored in stats. See [docs/efficiency.md](docs/efficiency.md) for details.
 
 ## Beta 2 controls
 
 - With `interactive=true`, answer a pending question via `cb_call` → `cb_answer`. Answers never grant permissions.
-- `checks` runs allowed checks after success. Each command requires explicit human approval and is declined in silent mode.
+- External `checks` run after success. Each command requires explicit human approval and is declined in silent mode.
 - `team=true` requests swarm mode. The CLI decides whether to create teammates.
 - `mode=interrupt` sends a replacement after confirmed cancellation. It cannot undo completed actions. Use `followup` to queue instead.
+
+## Beta 4: unattended checks and cost comparison
+
+- With project preauthorization, select static checks by file type, e.g. `"checks":["builtin:python-syntax","builtin:json"]`. Also available: `builtin:toml` (TOML syntax) and `builtin:conflicts` (merge markers). No matching files means no pass. These checks do not run project code or replace tests. Do not mix them with external commands.
+- Set `CB_BATON_HISTORY_DIR` to a private absolute path outside workspaces to retain terminal run summaries across restarts. Off by default; no chat bodies are saved.
+- Compare actual charges using `python3 -m cb_baton.compare_costs` with matched billing data on stdin. Smaller replies do not establish billing savings. See [the format](docs/efficiency.md).
+
+Pass `--history-dir "/absolute/private/history"` on install or update. For a short report, call `cb_usage_report` via `cb_call` with `{"compact":true}`. Optionally filter by `workspace_id` or `session_id` and timezone-aware `since` (inclusive) and `until` (exclusive) completion times. Use `--no-history` to stop recording without deleting stored data.
+
+**Recovery (Beta 4):** With history enabled, use `cb_call` with `{"name":"cb_recovery_report","arguments":{"limit":5}}` after a restart. The report distinguishes local activity, another process holding a lock, suspected interruptions and indeterminate sessions. Check prior changes and external effects before explicitly continuing with `session_id` and `expected_cwd`. Nothing is replayed automatically.
