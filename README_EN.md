@@ -1,12 +1,12 @@
 # CodeBuddy Baton
 
-For unattended use, install or update with `--approval hybrid --approval-channel silent --preauth project` and restart MCP. Only operations matching project rules are auto-approved. All other permission requests and manual checks are declined without prompts.
-
 [简体中文](README.md) · **English**
 
 Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact result in the same conversation. Baton bridges MCP and ACP over stdio. It needs no desktop automation or persistent login terminal.
 
-**v0.2.0-beta.2** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
+**v0.2.0-beta.3** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
+
+For unattended use, install or update with `--approval hybrid --approval-channel silent --preauth project` and restart MCP. Only operations matching project rules are auto-approved. All other permission requests and manual checks are declined without prompts.
 
 > Personal and internal business use is permitted, including commercial use of independent work products. External redistribution of Baton or derivatives must be free and include complete source. Sales, paid bundles and paid hosting require separate written permission. The previous release [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE) remains under Apache-2.0.
 
@@ -21,7 +21,7 @@ Baton lets Codex plan and review while CodeBuddy executes in a separate session.
 ## Install with an agent (copy this prompt)
 
 ```text
-Please fetch v0.2.0-beta.2 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
+Please fetch v0.2.0-beta.3 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
 ```
 
 ## Quick start
@@ -36,12 +36,12 @@ Requires Git and Python 3.11+. Run in an empty directory.
 
 **macOS**
 ```sh
-git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+git clone --depth 1 --branch v0.2.0-beta.3 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
 ```
 
 **Windows PowerShell**
 ```powershell
-git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git
+git clone --depth 1 --branch v0.2.0-beta.3 https://github.com/kunoyip-ops/codebuddy-baton.git
 if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
 ```
 
@@ -103,7 +103,7 @@ Use `message` and `reasoning_effort` as aliases for `task` and `effort`. With an
 
 Use `cb_read_session` for recent in-memory messages and `cb_list_sessions` with `query` to search. Through `cb_call`, list runs, inspect activity, edit or remove queued messages, and change display titles for the current process. See [the comparison in Chinese](docs/parity.md).
 
-Optional `hybrid` approval allows eligible document reads and small new document writes. Other permission requests need human review. An explicit opt-in `CB_BATON_PREAUTH=project` (default off; `hybrid` + `client` only) adds project pre-authorization for source reads/small new writes/unique precise edits and a tiny read-only `ls`/`find`/`head` grammar; `git` stays manual. See [approval details](docs/approval.md).
+Optional `hybrid` approval allows eligible document reads and small new document writes. Other requests require review or are declined in silent mode. An explicit opt-in `CB_BATON_PREAUTH=project` (default off; `hybrid` with `client` or `silent`) adds project pre-authorization for source reads/small new writes/unique precise edits and a tiny read-only `ls`/`find`/`head` grammar; `git` is never auto-approved. See [approval details](docs/approval.md).
 
 ## In-place dispatch and efficiency stats
 
@@ -125,6 +125,6 @@ Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report
 ## Beta 2 controls
 
 - With `interactive=true`, answer a pending question via `cb_call` → `cb_answer`. Answers never grant permissions.
-- `checks` runs allowed checks after success. Each command requires explicit human approval.
+- `checks` runs allowed checks after success. Each command requires explicit human approval and is declined in silent mode.
 - `team=true` requests swarm mode. The CLI decides whether to create teammates.
 - `mode=interrupt` sends a replacement after confirmed cancellation. It cannot undo completed actions. Use `followup` to queue instead.

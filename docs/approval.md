@@ -45,7 +45,7 @@ client 渠道下表单确认绑定到**具体 run 和具体活跃 tools/call**�
 
 ## 方案D项目预授权（`CB_BATON_PREAUTH=project`，默认关闭）
 
-默认 `CB_BATON_PREAUTH=off`，行为与上面完全一致。只有同时满足 **`CB_BATON_APPROVAL=hybrid` + `CB_BATON_APPROVAL_CHANNEL=client` + `CB_BATON_PREAUTH=project`** 时才启用；其他组合（包括 `native`、`reject`、`auto` 渠道）即使设置了 `project` 也不会扩大自动放行范围。该开关只影响本桥对真实 ACP `session/request_permission` 的自动判断，不修改 Codex/CodeBuddy 系统权限、不传跳过权限参数、不新增模型可调用的审批工具，也不会在人工确认之外代填表单。
+默认 `CB_BATON_PREAUTH=off`，行为与上面完全一致。只有同时满足 **`CB_BATON_APPROVAL=hybrid` + 渠道为 `client` 或 `silent` + `CB_BATON_PREAUTH=project`** 时才启用；其他组合（包括 `native`、`reject`、`auto` 渠道）即使设置了 `project` 也不会扩大自动放行范围。该开关只影响本桥对真实 ACP `session/request_permission` 的自动判断，不修改 Codex/CodeBuddy 系统权限、不传跳过权限参数、不新增模型可调用的审批工具，也不会在人工确认之外代填表单。
 
 触发自动放行还必须同时满足：
 
@@ -82,7 +82,7 @@ client 渠道下表单确认绑定到**具体 run 和具体活跃 tools/call**�
 
 ### Git 状态/差异：保持人工
 
-`git status` / `git diff`（以及任何 `git` 命令）**不会被方案D自动放行**，即使写成固定形式也交由本人确认。原因：在外部 Bash 中执行 Git 时，仅靠命令白名单无法可靠排除仓库/全局/环境配置和 `.gitattributes` 触发的 fsmonitor hook、clean/smudge filter、外部 diff/textconv 驱动、pager、`core.hooksPath` 或其他外部程序，且无法在不读取/执行仓库配置的前提下保证仓库发现、include、工作树/属性/排序文件等不越出当前 cwd。因此判定为 `git_requires_manual_review`，保留人工（client 表单）确认；`cb_health.approval.preauth.auto_allow_git_status_diff` 恒为 `false`，`git_status_diff` 为 `manual_only`。若未来要自动放行，必须先实现可验证的无外部程序、无配置执行、无越界固定执行环境，否则不得扩大。
+`git status` / `git diff`（以及任何 `git` 命令）**不会被方案D自动放行**，在 silent 下拒绝，client 下交由本人确认。原因：在外部 Bash 中执行 Git 时，仅靠命令白名单无法可靠排除仓库/全局/环境配置和 `.gitattributes` 触发的 fsmonitor hook、clean/smudge filter、外部 diff/textconv 驱动、pager、`core.hooksPath` 或其他外部程序，且无法在不读取/执行仓库配置的前提下保证仓库发现、include、工作树/属性/排序文件等不越出当前 cwd。因此判定为 `git_requires_manual_review`，保留人工（client 表单）确认；`cb_health.approval.preauth.auto_allow_git_status_diff` 恒为 `false`，`git_status_diff` 为 `manual_only`。若未来要自动放行，必须先实现可验证的无外部程序、无配置执行、无越界固定执行环境，否则不得扩大。
 
 ## 人工审批与 form elicitation
 
@@ -111,12 +111,12 @@ client 渠道下表单确认绑定到**具体 run 和具体活跃 tools/call**�
 `cb_health` 的 `approval` 字段包含：
 
 - `mode`: `reject` / `native` / `hybrid`
-- `channel`: `auto` / `client`
+- `channel`: `auto` / `client` / `silent`
 - `client_only`: 是否 `client` 渠道
 - `native_dialog_allowed` / `client_form_required`: 当前模式与渠道下是否允许系统弹窗/必须走 client 表单
 - `forwarding`: 是否可能转人工（`native`/`hybrid` 为 `true`）
 - `auto_approve`: 始终为 `false`（不存在全局自动批准）
-- `preauth`: `setting`（`off`/`project`/`invalid`）、`enabled`（仅 `hybrid+client+project` 为 `true`）、`default:"off"`、`opt_in`、`requires`、`strict_request_match`、`auto_allow_source_read`、`auto_allow_new_small_source_write`、`auto_allow_unique_source_edit`、`auto_allow_readonly_ls_find_head`、`auto_allow_git_status_diff:false`、`git_status_diff:"manual_only"`、允许扩展名列表、大小上限（含 Bash description 最大字符数）和只读命令列表
+- `preauth`: `setting`（`off`/`project`/`invalid`）、`enabled`（仅 `hybrid+client+project` 或 `hybrid+silent+project` 为 `true`）、`default:"off"`、`opt_in`、`requires`、`strict_request_match`、`auto_allow_source_read`、`auto_allow_new_small_source_write`、`auto_allow_unique_source_edit`、`auto_allow_readonly_ls_find_head`、`auto_allow_git_status_diff:false`、`git_status_diff:"manual_only"`、允许扩展名列表、大小上限（含 Bash description 最大字符数）和只读命令列表
 - `policy`: 当前策略信息（`hybrid`、`auto_allow_safe_read_documents`、`auto_allow_new_small_write_documents`、允许文档扩展名，以及方案D启用时的 `project_preauth`、源码自动门与 `allowed_source_extensions`；`git_auto_allow` 恒为 `false`）
 - `manual_channel`: `reject` / `native` / auto hybrid 的 `elicitation_for_active_cb_dispatch_else_native` / client 渠道的 `elicitation_for_active_cb_dispatch_or_cb_wait`
 - `client_capabilities`: `initialized`、`elicitation_declared`、`form_elicitation`、`elicitation`/`form` 等客户端能力快照
@@ -137,4 +137,4 @@ python3 -m unittest tests.test_approval_size -v
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖：安全 txt/md/rst 读取与新建小文本自动放行、`params._meta`/`toolCall._meta`、隐藏/敏感/凭证/配置/指令/硬链接/符号链接/穿越/额外参数/已有覆盖/大文本/非文档/命令等拒绝转人工、高风险人工 elicitation 允许、空表单/别名/多余键/非布尔值拒绝、拒绝/取消/超时/异常不回退原生弹窗、等待中 `cb_cancel`、`cb_dispatch` 提前超时后已过期表单不得放行、客户端不支持或异步 `cb_send` 回退原生对话框（auto 旧模式）、`client` 渠道下异步审批先于 `cb_wait` 有界等待接管/先 `cb_wait` 后审批、拒绝/空表单/超时/无能力/取消/过期 fail closed 且系统弹窗调用数为 0、多 run 并发防串单、checks 走同渠道或安全拒绝、安装器更新保留渠道设置、`native`/`reject` 旧模式保持不变、健康状态策略及客户端能力（form/旧式 `{}`/url-only）校验；方案D覆盖：默认关闭、仅 hybrid+client 生效、源码 Read/新建 Write/唯一非删除 Edit 正例与配置/启动/安装/指令/隐藏/敏感/链接/硬链接/越界/额外参数/整文件覆盖/删除/重复 old_string/超大负例、`ls/find/head` 安全组合与元字符/注入/裸通配符/危险 flags/越界/软链接负例、Bash 实测 `command+description` 形状与恶意/超长/控制字符/非字符串/额外字段拒绝、Git 保持人工、严格 toolName/rawInput 一致性及 health 字段；`tests/test_approval_size.py` 覆盖真实 `tool_call` + 权限请求结构下 6k~64 KiB 源码 Write（含多字节 UTF-8 与 JSON 转义膨胀）完整保留并单次自动放行、64 KiB 边界与 512 KiB 数据硬上限拒绝、6000 字符展示边界与完整人工展示、缺参/过长/无效/冲突原因码及不泄漏参数、旧模式与历史不一致转人工行为。
+测试覆盖：安全 txt/md/rst 读取与新建小文本自动放行、`params._meta`/`toolCall._meta`、隐藏/敏感/凭证/配置/指令/硬链接/符号链接/穿越/额外参数/已有覆盖/大文本/非文档/命令等拒绝转人工、高风险人工 elicitation 允许、空表单/别名/多余键/非布尔值拒绝、拒绝/取消/超时/异常不回退原生弹窗、等待中 `cb_cancel`、`cb_dispatch` 提前超时后已过期表单不得放行、客户端不支持或异步 `cb_send` 回退原生对话框（auto 旧模式）、`client` 渠道下异步审批先于 `cb_wait` 有界等待接管/先 `cb_wait` 后审批、拒绝/空表单/超时/无能力/取消/过期 fail closed 且系统弹窗调用数为 0、多 run 并发防串单、checks 走同渠道或安全拒绝、安装器更新保留渠道设置、`native`/`reject` 旧模式保持不变、健康状态策略及客户端能力（form/旧式 `{}`/url-only）校验；方案D覆盖：默认关闭、仅 hybrid 搭配 client 或 silent 生效、源码 Read/新建 Write/唯一非删除 Edit 正例与配置/启动/安装/指令/隐藏/敏感/链接/硬链接/越界/额外参数/整文件覆盖/删除/重复 old_string/超大负例、`ls/find/head` 安全组合与元字符/注入/裸通配符/危险 flags/越界/软链接负例、Bash 实测 `command+description` 形状与恶意/超长/控制字符/非字符串/额外字段拒绝、Git 保持人工、严格 toolName/rawInput 一致性及 health 字段；`tests/test_approval_size.py` 覆盖真实 `tool_call` + 权限请求结构下 6k~64 KiB 源码 Write（含多字节 UTF-8 与 JSON 转义膨胀）完整保留并单次自动放行、64 KiB 边界与 512 KiB 数据硬上限拒绝、6000 字符展示边界与完整人工展示、缺参/过长/无效/冲突原因码及不泄漏参数、旧模式与历史不一致转人工行为。

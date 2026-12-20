@@ -24,7 +24,7 @@ from typing import Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "package_release.py"
-VERSION = "0.2.0-beta.2"
+VERSION = "0.2.0-beta.3"
 CHECKSUM_FILE = "SHA256SUMS.txt"
 
 
@@ -395,7 +395,7 @@ class ReleasePackagerTests(unittest.TestCase):
         )
         self.assertEqual(artifacts.checksums_path.read_text(encoding="utf-8"), expected_manifest)
         for line in expected_manifest.splitlines():
-            self.assertRegex(line, r"^[0-9a-f]{64}  codebuddy-baton-0\.2\.0-beta\.2\.(?:tar\.gz|zip)$")
+            self.assertRegex(line, r"^[0-9a-f]{64}  codebuddy-baton-0\.2\.0-beta\.3\.(?:tar\.gz|zip)$")
 
     def test_build_is_byte_reproducible(self) -> None:
         first_dir = self.tmp / "dist-first"

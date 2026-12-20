@@ -1,12 +1,12 @@
 # CodeBuddy Baton
 
-免点授权：安装或更新时指定 `--approval hybrid --approval-channel silent --preauth project`，重启 MCP。仅自动放行项目规则内操作，其他直接拒绝，不弹窗；需要逐条审批的 checks 不执行。
-
 **简体中文** · [English](README_EN.md)
 
 把 Codex 的任务交给本机 CodeBuddy Code CLI，在原对话收取结果。Baton 通过 stdio 连接 MCP 与 ACP，无需操控桌面、模拟输入或保持登录终端开启。
 
-**v0.2.0-beta.2** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
+**v0.2.0-beta.3** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
+
+免点授权：安装或更新时指定 `--approval hybrid --approval-channel silent --preauth project`，重启 MCP。仅自动放行项目规则内操作，其他直接拒绝，不弹窗；需要逐条审批的 checks 不执行。
 
 > 允许个人和企业内部使用，独立工作成果可商用。对外分发 Baton 或其衍生版本须免费并提供完整源码；销售、付费捆绑或提供收费服务须另获书面授权。旧版 [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE)，该版本仍适用 Apache-2.0。
 
@@ -21,7 +21,7 @@ Baton 让 Codex 负责拆分任务和验收，让 CodeBuddy 在独立会话里�
 ## 让 Agent 安装（复制这一句话）
 
 ```text
-请从 https://github.com/kunoyip-ops/codebuddy-baton 获取 v0.2.0-beta.2，检查本机依赖并按系统运行对应安装脚本，将 CodeBuddy Baton 注册到 Codex，保留现有配置和审批设置，遇到登录或授权时停下来让我操作，最后运行 doctor 并告诉我检查结果。
+请从 https://github.com/kunoyip-ops/codebuddy-baton 获取 v0.2.0-beta.3，检查本机依赖并按系统运行对应安装脚本，将 CodeBuddy Baton 注册到 Codex，保留现有配置和审批设置，遇到登录或授权时停下来让我操作，最后运行 doctor 并告诉我检查结果。
 ```
 
 ## 快速开始
@@ -36,12 +36,12 @@ Baton 让 Codex 负责拆分任务和验收，让 CodeBuddy 在独立会话里�
 
 **macOS**
 ```sh
-git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+git clone --depth 1 --branch v0.2.0-beta.3 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
 ```
 
 **Windows PowerShell**
 ```powershell
-git clone --depth 1 --branch v0.2.0-beta.2 https://github.com/kunoyip-ops/codebuddy-baton.git
+git clone --depth 1 --branch v0.2.0-beta.3 https://github.com/kunoyip-ops/codebuddy-baton.git
 if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
 ```
 
@@ -118,7 +118,7 @@ bash install.sh
 ## Beta 2 新功能
 
 - `interactive=true` 允许任务暂停提问。用 `cb_call` 调用 `cb_answer` 提交答案，不能代替权限审批。
-- `checks` 指定验收命令。任务成功后，每条命令都需要本人确认。
+- `checks` 指定验收命令。任务成功后，每条命令都需要本人确认；silent 下拒绝执行。
 - `team=true` 请求 CLI 以 swarm 模式启动，实际组队由 CLI 决定。
 - `mode=interrupt` 在旧回合确认取消后续发，已执行的操作不会回滚。需要按顺序追加时使用 `followup`。
-- 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建；`CB_BATON_PREAUTH=project`（默认关闭，仅 hybrid+client）可 opt-in 方案D项目预授权（源码 Read/新建小 Write/唯一精确 Edit 与极小只读 ls/find/head，git 保持人工）。[完整对照](docs/parity.md)
+- 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建；`CB_BATON_PREAUTH=project`（默认关闭，仅 hybrid 搭配 client 或 silent）可 opt-in 方案D项目预授权（源码 Read/新建小 Write/唯一精确 Edit 与极小只读 ls/find/head，git 不自动放行）。[完整对照](docs/parity.md)

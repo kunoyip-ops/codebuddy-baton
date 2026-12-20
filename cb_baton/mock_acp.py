@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover - direct script execution
     try:
         from cb_baton import __version__ as PACKAGE_VERSION
     except Exception:
-        PACKAGE_VERSION = "0.2.0-beta.2"
+        PACKAGE_VERSION = "0.2.0-beta.3"
 
 DEBUG = os.environ.get("CB_MOCK_DEBUG") == "1"
 WRITE_LOCK = threading.Lock()

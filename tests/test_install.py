@@ -288,7 +288,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         result = self.parse_json(first)
         self.assertTrue(result["ok"])
         self.assertEqual(result["version"], installer.TARGET_VERSION)
-        self.assertEqual(result["version"], "0.2.0-beta.2")
+        self.assertEqual(result["version"], "0.2.0-beta.3")
         self.assertEqual(result["codex"]["action"], "added")
         self.assertTrue(Path(result["codex"]["backup"]).is_file())
         self.assertEqual(Path(result["codex"]["backup"]).read_bytes(), manifest_before)
@@ -306,7 +306,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         self.assertEqual(list(self.install_dir.rglob("*.pyc")), [])
         meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["name"], "codebuddy-baton")
-        self.assertEqual(meta["version"], "0.2.0-beta.2")
+        self.assertEqual(meta["version"], "0.2.0-beta.3")
         self.assertEqual(meta["model"], "deepseek-v4.1-flash")
         self.assertEqual(meta["approval"], "native")
         self.assertTrue(meta["codex_registered"])
@@ -366,7 +366,7 @@ class InstallerLifecycleTests(InstallerTestBase):
         self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
         doc = self.parse_json(doctor)
         self.assertTrue(doc["ok"])
-        self.assertEqual(doc["installed_version"], "0.2.0-beta.2")
+        self.assertEqual(doc["installed_version"], "0.2.0-beta.3")
         checks = {c["name"]: c for c in doc["checks"]}
         for name in ("python", "platform", "install", "workspace_home", "wrapper", "cli", "codex", "login"):
             self.assertIn(name, checks)
@@ -870,12 +870,12 @@ class InstallerUpdateTests(InstallerTestBase):
         up = self.parse_json(update)
         self.assertTrue(up["ok"], up)
         self.assertTrue(up["changed"])
-        self.assertEqual(up["version"], "0.2.0-beta.2")
-        self.assertEqual(up["previous_version"], "0.2.0-beta.2")
+        self.assertEqual(up["version"], "0.2.0-beta.3")
+        self.assertEqual(up["previous_version"], "0.2.0-beta.3")
         self.assertEqual((self.install_dir / "cb_baton" / "release_marker.py").read_text(encoding="utf-8"), "# v2 release marker\n")
         new_meta = json.loads((self.install_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertIn("cb_baton/release_marker.py", new_meta["files"])
-        self.assertEqual(new_meta["version"], "0.2.0-beta.2")
+        self.assertEqual(new_meta["version"], "0.2.0-beta.3")
         tree_backup = Path(up["install_backup"])
         self.assertTrue(tree_backup.is_dir())
         self.assertFalse((tree_backup / "cb_baton" / "release_marker.py").exists())
@@ -1278,7 +1278,7 @@ class InstallerUpdateTests(InstallerTestBase):
         allowed_result = self.parse_json(allowed)
         self.assertTrue(allowed_result["ok"])
         self.assertEqual(allowed_result["previous_version"], "9.9.9")
-        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["version"], "0.2.0-beta.2")
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["version"], "0.2.0-beta.3")
 
     def test_update_unlocks_legacy_default_cb_baton_model_with_backup(self) -> None:
         cli = self.make_fake_cli()
@@ -1577,7 +1577,7 @@ class InstallerUnitTests(unittest.TestCase):
     def test_release_version_matches_pyproject(self) -> None:
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(installer.TARGET_VERSION, project["project"]["version"])
-        self.assertEqual(installer.TARGET_VERSION, "0.2.0-beta.2")
+        self.assertEqual(installer.TARGET_VERSION, "0.2.0-beta.3")
         doc = (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
         self.assertIn(installer.TARGET_VERSION, doc)
 
