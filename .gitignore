@@ -1,0 +1,38 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+*.log
+
+# Local runtime, scratch projects and workspaces (never commit or package)
+.runtime/
+workspaces/
+sandbox-project/
+examples/*local*
+examples/**/*local*
+
+# Build and release output
+dist/
+build/
+*.egg-info/
+
+# Python environments and tool/test caches
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local environment and secret material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Private development notes and local verification output
+/REPORT.md
+/evidence/

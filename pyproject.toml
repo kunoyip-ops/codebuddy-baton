@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codebuddy-baton"
+version = "0.2.0-beta.1"
+description = "Low-token independent-session MCP bridge for CodeBuddy ACP"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = []
+keywords = ["acp", "codebuddy", "codex", "mcp", "stdio"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Tools",
+]
+
+[project.scripts]
+codebuddy-baton = "cb_baton.server:serve"
+
+[tool.setuptools]
+packages = ["cb_baton"]
+include-package-data = false

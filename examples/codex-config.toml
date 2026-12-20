@@ -1,0 +1,23 @@
+# codebuddy-baton: 真实独立 CodeBuddy Code CLI 配置示例（占位路径，未自动写入任何外部配置）
+# 前提：CB_BATON_CLI 指向自己安装并可用的独立 CodeBuddy Code CLI，而不是 IDE 启动器或 runtime/codebuddy 目录。
+# 合并本表到你的 Codex 配置后，新开会话让 Codex 重新加载 MCP。
+
+[mcp_servers.codebuddy-baton]
+command = "/usr/local/bin/python3"
+args = ["/absolute/path/to/codebuddy-baton/bin/codebuddy-baton"]
+cwd = "/absolute/path/to/codebuddy-baton"
+# 让 cb_wait 有机会长时间等待；服务端单次 wait 上限要低于此值。
+tool_timeout_sec = 3600
+
+[mcp_servers.codebuddy-baton.env]
+CB_BATON_BACKEND = "acp"
+CB_BATON_CLI = "/absolute/path/to/standalone/codebuddy"
+CB_BATON_ROOTS = "/absolute/path/to/project"
+CB_BATON_WAIT_MAX_S = "3500"
+CB_BATON_RUN_TIMEOUT_S = "7200"
+CB_BATON_MAX_FINAL_CHARS = "8000"
+# 审批默认拒绝（不弹窗）。改为 "native" 才在本机显示原生审批对话框；
+# 仅明确点击“仅允许一次”才选择唯一 allow_once，绝不持久授权。
+CB_BATON_APPROVAL = "reject"
+CB_BATON_APPROVAL_TIMEOUT_S = "120"
+# CB_BATON_DEBUG = "1"

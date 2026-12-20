@@ -1,0 +1,17 @@
+# codebuddy-baton: 无真实 CLI 时的离线演示配置（显式 mock backend）
+# 仅用于本地离线演示/联调，返回的是 mock 的确定性文本，不是模型输出。
+# 占位路径请自行替换；本文件不会自动写入任何外部配置。
+
+[mcp_servers.codebuddy-baton-mock]
+command = "/usr/local/bin/python3"
+args = ["/absolute/path/to/codebuddy-baton/bin/codebuddy-baton"]
+cwd = "/absolute/path/to/codebuddy-baton"
+tool_timeout_sec = 60
+
+[mcp_servers.codebuddy-baton-mock.env]
+CB_BATON_BACKEND = "mock"
+CB_BATON_ROOTS = "/absolute/path/to/project"
+CB_BATON_WAIT_MAX_S = "20"
+CB_BATON_RUN_TIMEOUT_S = "120"
+CB_BATON_APPROVAL = "reject"
+CB_BATON_APPROVAL_TIMEOUT_S = "120"

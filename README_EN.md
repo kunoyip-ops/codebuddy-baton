@@ -1,0 +1,80 @@
+# CodeBuddy Baton
+
+[简体中文](README.md) · **English**
+
+Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact result in the same conversation. Baton bridges MCP and ACP over stdio. It needs no desktop automation or persistent login terminal.
+
+**v0.2.0-beta.1** · Python 3.11+ · [Apache-2.0](LICENSE) · [Changelog](CHANGELOG.md)
+
+## Quick start
+
+1. Extract a release and open a terminal in its root. Install Python 3.11+, Codex and the standalone [CodeBuddy Code CLI](https://www.codebuddy.cn/docs/cli/installation) with ACP support. Run `codebuddy`, sign in yourself and exit the CLI.
+2. Review the [installer notes](docs/install.md) and run the command for your platform. The installer registers the server in your Codex configuration.
+3. Restart Codex and ask it to call `cb_health` and `cb_list_workspaces`. A handshake checks protocol support. Send a real task to verify login and quota.
+
+### Install from GitHub
+
+Requires Git and Python 3.11+. Run in an empty directory.
+
+**macOS**
+```sh
+git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+```
+
+**Windows PowerShell**
+```powershell
+git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git
+if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
+```
+
+### Install from a release archive
+
+**macOS**
+```sh
+bash install.sh
+```
+
+**Windows PowerShell**
+```powershell
+.\install.ps1
+```
+
+## First task
+
+> Use CodeBuddy Baton to start a new session in workspace demo. Use no tools. Reply only READY.
+
+Equivalent arguments for `cb_dispatch` follow. A real prompt goes to CodeBuddy and may consume credits.
+
+```json
+{"workspace_name":"demo","new_session":true,"task":"Do not use tools. Reply only READY."}
+```
+
+With a workspace home configured, the first request creates demo. Subsequent requests by name prefer an idle session in the same directory. Pass `new_session: true` to isolate context. Allow existing projects through `CB_BATON_ROOTS` and find their IDs with `cb_list_workspaces`.
+
+| Action | MCP tools |
+| --- | --- |
+| Check configuration and models | `cb_health`, `cb_list_models` |
+| Create or discover workspaces | `cb_create_workspace`, `cb_list_workspaces` |
+| Find sessions in this process | `cb_list_sessions` |
+| Send and wait | `cb_dispatch` |
+| Longer jobs | `cb_send` → `cb_wait`, inspect with `cb_status`, cancel with `cb_cancel` |
+
+The default model is `deepseek-v4.1-flash`. A new session can specify `model` and `effort`. Availability depends on your CLI, account and model. After a wait timeout, reuse the run_id to wait again. Check state and error before assuming success.
+
+## Permissions and lifecycle
+
+- In `native` mode, review each permission request the CLI forwards and allow it once if appropriate. Manual configuration defaults to `reject`. Working directory restrictions do not sandbox child processes. Only use trusted projects. Read the [security notes](SECURITY.md).
+- Keep the MCP host running. Workspaces can be rediscovered. In-memory sessions and run records disappear when the server exits. Cancellation cannot undo completed actions.
+- Dispatch, continuation and one-time approval for file writes were tested on macOS arm64 with CodeBuddy Code 2.191.3. Windows native dialogs still need hands-on verification. Other MCP clients have not been tested.
+
+## Maintenance
+
+From the release directory run `python3 scripts/install.py doctor` (use `py -3` instead of `python3` on Windows). Extract a newer release and run `python3 scripts/install.py update` to upgrade. Run `bash uninstall.sh` or `.\uninstall.ps1` to uninstall. Keep your projects and CLI login data.
+
+[Manual configuration](examples/codex-config.toml) · [Offline example](examples/codex-config.mock.toml) · [Environment variables in Chinese](docs/configuration.md)
+
+From a Git checkout, run the offline suite with `python3 -m unittest discover -s tests -v`. Remove credentials, account configuration and private prompts from bug reports.
+
+### Optional session recovery
+
+Set `CB_BATON_HISTORY_DIR` to a dedicated private directory outside workspaces. Use `cb_list_sessions(include_history=true)` and explicitly pass a previous `session_id`. Baton records metadata only. Recovery depends on CLI support for session/load. [Recovery details in Chinese](docs/history.md)

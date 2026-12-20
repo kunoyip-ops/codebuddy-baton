@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Offline mock ACP agent used by codebuddy-baton tests and demos.
+
+It is a real stdio subprocess speaking newline-delimited JSON-RPC/ACP:
+  * initialize
+  * session/new, session/load
+  * session/prompt (streams session/update notifications)
+  * session/cancel
+  * session/request_permission (used to prove fail-closed approval handling)
+
+No model, network, credentials, or user configuration is involved.  The prompt
+markers below only drive deterministic test scenarios:
+  [tool]          stream thought + tool_call events + reply
+  [permission]    ask the client for permission and report the decision
+  [slow:SECONDS]  sleep but honour cancellation
+  [hang]          never finish (test overall run timeout + process cleanup)
+  [unresponsive]  ignore session/cancel (test cancel grace + forced kill)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+try:
+    from . import __version__ as PACKAGE_VERSION
+except Exception:  # pragma: no cover - direct script execution
+    _ROOT = str(Path(__file__).resolve().parents[1])
+    if _ROOT not in sys.path:
+        sys.path.insert(0, _ROOT)
+    try:
+        from cb_baton import __version__ as PACKAGE_VERSION
+    except Exception:
+        PACKAGE_VERSION = "0.2.0-beta.1"
+
+DEBUG = os.environ.get("CB_MOCK_DEBUG") == "1"
+WRITE_LOCK = threading.Lock()
+STATE_LOCK = threading.RLock()
+PENDING_LOCK = threading.Lock()
+_ID_LOCK = threading.Lock()
+_NEXT_ID = 1000
+_PENDING: dict[Any, dict[str, Any]] = {}
+_SESSIONS: dict[str, dict[str, Any]] = {}
+_STATE_DIR = os.environ.get("CB_MOCK_STATE_DIR") or ""
+_OUT = sys.stdout.buffer
+CLI_MODEL: str = "deepseek-v4.1-flash"
+CLI_EFFORT: str | None = None
+
+HELP_TEXT = """Mock CodeBuddy CLI
+
+Usage:
+  mock_acp.py --acp [options]
+
+Options:
+  --model <id>         Set the model for this session
+  --effort <level>     Thinking effort for a new session: minimal, low, medium, high, xhigh, or max
+  -h, --help           Show this help
+
+Default model: deepseek-v4.1-flash
+
+Available models:
+  deepseek-v4.1-flash   Fast default model
+  deepseek-v4.1         DeepSeek V4.1
+  deepseek-v4.1-pro     DeepSeek V4.1 Pro
+"""
+
+
+def _debug(message: str) -> None:
+    if DEBUG:
+        sys.stderr.write(f"[mock-acp] {message}\n")
+        sys.stderr.flush()
+
+
+def send_obj(obj: dict[str, Any]) -> None:
+    data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    with WRITE_LOCK:
+        try:
+            _OUT.write(data)
+            _OUT.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+
+def send_response(request_id: Any, result: dict[str, Any] | None = None, error: dict[str, Any] | None = None) -> None:
+    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+    if error is not None:
+        msg["error"] = error
+    else:
+        msg["result"] = result if result is not None else {}
+    send_obj(msg)
+
+
+def send_notification(method: str, params: dict[str, Any]) -> None:
+    send_obj({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+def alloc_id() -> int:
+    global _NEXT_ID
+    with _ID_LOCK:
+        _NEXT_ID += 1
+        return _NEXT_ID
+
+
+def _state_path(session_id: str) -> Path | None:
+    if not _STATE_DIR:
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:100]
+    return Path(_STATE_DIR) / f"{safe}.json"
+
+
+def save_session(session_id: str, session: dict[str, Any]) -> None:
+    path = _state_path(session_id)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "cwd": session.get("cwd"),
+                    "turns": int(session.get("turns", 0)),
+                    "model": session.get("model"),
+                    "effort": session.get("effort"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def load_session_state(session_id: str) -> dict[str, Any] | None:
+    with STATE_LOCK:
+        if session_id in _SESSIONS:
+            return _SESSIONS[session_id]
+    path = _state_path(session_id)
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        session = {
+            "cwd": data.get("cwd"),
+            "turns": int(data.get("turns", 0)),
+            "model": data.get("model") if isinstance(data.get("model"), str) else CLI_MODEL,
+            "effort": data.get("effort") if isinstance(data.get("effort"), str) else CLI_EFFORT,
+            "busy": False,
+            "cancel_event": None,
+        }
+        with STATE_LOCK:
+            _SESSIONS[session_id] = session
+        return session
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def emit_update(session_id: str, update: dict[str, Any]) -> None:
+    send_notification("session/update", {"sessionId": session_id, "update": update})
+
+
+def emit_text(session_id: str, text: str) -> None:
+    emit_update(
+        session_id,
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        },
+    )
+
+
+def ask_permission(
+    session_id: str,
+    cancel_event: threading.Event,
+    options: list[dict[str, str]],
+    tool_call: dict[str, Any] | None = None,
+    request_session_id: str | None = None,
+) -> dict[str, Any]:
+    request_id = alloc_id()
+    event = threading.Event()
+    holder: dict[str, Any] = {}
+    with PENDING_LOCK:
+        _PENDING[request_id] = {"event": event, "holder": holder}
+    send_obj(
+        {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": request_session_id if request_session_id is not None else session_id,
+                "toolCall": tool_call
+                or {
+                    "toolCallId": "call_perm",
+                    "title": "Mock execute command",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": {"command": "echo mock"},
+                },
+                "options": options,
+            },
+        }
+    )
+    deadline = time.monotonic() + 10.0
+    while not event.wait(0.05):
+        if cancel_event.is_set() or time.monotonic() >= deadline:
+            with PENDING_LOCK:
+                _PENDING.pop(request_id, None)
+            return {"outcome": {"outcome": "cancelled"}}
+    with PENDING_LOCK:
+        _PENDING.pop(request_id, None)
+    msg = holder.get("msg") or {}
+    if "error" in msg:
+        return {"outcome": {"outcome": "cancelled"}}
+    result = msg.get("result")
+    if isinstance(result, dict) and isinstance(result.get("outcome"), dict):
+        return result
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+def request_client(method: str, params: dict[str, Any], timeout_s: float = 5.0) -> dict[str, Any]:
+    request_id = alloc_id()
+    event = threading.Event()
+    holder: dict[str, Any] = {}
+    with PENDING_LOCK:
+        _PENDING[request_id] = {"event": event, "holder": holder}
+    send_obj({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+    if not event.wait(timeout_s):
+        with PENDING_LOCK:
+            _PENDING.pop(request_id, None)
+        return {"error": {"code": "timeout", "message": "client request timeout"}}
+    with PENDING_LOCK:
+        _PENDING.pop(request_id, None)
+    return holder.get("msg") or {}
+
+
+def select_kind(outcome: dict[str, Any], options: list[dict[str, str]]) -> str:
+    if outcome.get("outcome") == "selected":
+        selected = outcome.get("optionId")
+        for opt in options:
+            if opt["optionId"] == selected:
+                return opt["kind"]
+    return "cancelled"
+
+
+def finish_prompt(request_id: Any, session_id: str, session: dict[str, Any], cancel_event: threading.Event, stop_reason: str) -> None:
+    with STATE_LOCK:
+        if session.get("cancel_event") is cancel_event:
+            session["busy"] = False
+            session["cancel_event"] = None
+    send_response(request_id, result={"stopReason": stop_reason})
+
+
+def run_prompt(request_id: Any, session_id: str, session: dict[str, Any], prompt_text: str, turn: int, cancel_event: threading.Event) -> None:
+    try:
+        if "[model]" in prompt_text:
+            effort = session.get("effort")
+            emit_text(
+                session_id,
+                f"MODEL={session.get('model')};EFFORT={effort if effort else 'none'};TURN={turn}",
+            )
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[hang]" in prompt_text:
+            time.sleep(3600)
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+        if "[unresponsive]" in prompt_text:
+            time.sleep(3600)
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+
+        slow_match = re.search(r"\[slow(?::([0-9]+(?:\.[0-9]+)?))?\]", prompt_text)
+        if slow_match:
+            seconds = float(slow_match.group(1)) if slow_match.group(1) else 2.0
+            emit_text(session_id, "slow-")
+            emit_text(session_id, "working")
+            if cancel_event.wait(seconds):
+                finish_prompt(request_id, session_id, session, cancel_event, "cancelled")
+                return
+            emit_text(session_id, " done")
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+
+        if "[permission" in prompt_text:
+            include_reject = "[permission-no-reject]" not in prompt_text
+            options = [
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "allow-always", "name": "Always allow", "kind": "allow_always"},
+            ]
+            if include_reject:
+                options.extend(
+                    [
+                        {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                        {"optionId": "reject-always", "name": "Always reject", "kind": "reject_always"},
+                    ]
+                )
+            tool_update: dict[str, Any] | None = {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_perm",
+                "title": "Mock execute command",
+                "kind": "execute",
+                "name": "mock_shell",
+                "status": "pending",
+            }
+            request_tool_call: dict[str, Any] | None = None
+            request_session_id = session_id
+            if "[permission-write]" in prompt_text:
+                # Mirrors a real CodeBuddy request: no title/kind, tool name in _meta.
+                tool_update = None
+                request_tool_call = {
+                    "toolCallId": "call_write",
+                    "status": "pending",
+                    "rawInput": {
+                        "file_path": "/absolute/placeholder/baton-check.txt",
+                        "content": "BATON-721",
+                    },
+                    "_meta": {"codebuddy.ai/toolName": "Write"},
+                }
+            elif "[permission-update]" in prompt_text:
+                tool_update = {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_update",
+                    "title": "Stored update operation",
+                    "kind": "edit",
+                    "name": "mock_edit",
+                    "status": "pending",
+                    "rawInput": {"file_path": "/absolute/placeholder/from-update.txt", "content": "UPDATED"},
+                    "locations": [{"path": "/absolute/placeholder/from-update.txt"}],
+                }
+                request_tool_call = {"toolCallId": "call_update", "status": "pending"}
+            elif "[permission-missing]" in prompt_text:
+                tool_update = None
+                request_tool_call = {"toolCallId": "call_missing"}
+            elif "[permission-ambiguous]" in prompt_text:
+                options = [
+                    {"optionId": "allow-once-1", "name": "Allow once (a)", "kind": "allow_once"},
+                    {"optionId": "allow-once-2", "name": "Allow once (b)", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                ]
+            elif "[permission-wrong-session]" in prompt_text:
+                request_session_id = "wrong-session-id"
+            if tool_update is not None:
+                emit_update(session_id, tool_update)
+            result = ask_permission(
+                session_id,
+                cancel_event,
+                options,
+                tool_call=request_tool_call,
+                request_session_id=request_session_id,
+            )
+            outcome = result.get("outcome") if isinstance(result, dict) else {}
+            if not isinstance(outcome, dict):
+                outcome = {"outcome": "cancelled"}
+            decision = select_kind(outcome, options)
+            tool_id = (
+                request_tool_call.get("toolCallId")
+                if isinstance(request_tool_call, dict) and request_tool_call.get("toolCallId")
+                else (tool_update.get("toolCallId") if tool_update else "call_perm")
+            )
+            if decision in ("allow_once", "allow_always"):
+                emit_update(
+                    session_id,
+                    {"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "status": "completed"},
+                )
+                emit_text(session_id, "mock permission allow-executed")
+            elif decision in ("reject_once", "reject_always"):
+                emit_update(
+                    session_id,
+                    {"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "status": "failed"},
+                )
+                emit_text(session_id, "mock permission denied")
+            else:
+                emit_update(
+                    session_id,
+                    {"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "status": "failed"},
+                )
+                emit_text(session_id, "mock permission cancelled")
+            stop = "cancelled" if cancel_event.is_set() else "end_turn"
+            finish_prompt(request_id, session_id, session, cancel_event, stop)
+            return
+
+        if "[fs-request]" in prompt_text:
+            response = request_client(
+                "fs/read_text_file",
+                {"sessionId": session_id, "path": "/definitely/not/read/by/mock", "line": 1, "limit": 1},
+            )
+            if isinstance(response.get("error"), dict) and response["error"].get("code") == -32601:
+                emit_text(session_id, "unsupported-request-rejected")
+            elif "result" in response:
+                emit_text(session_id, "unsupported-request-unexpectedly-handled")
+            else:
+                emit_text(session_id, "unsupported-request-no-error")
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+
+        if "[tool]" in prompt_text:
+            emit_update(
+                session_id,
+                {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "mock thinking"},
+                },
+            )
+            emit_update(
+                session_id,
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_tool",
+                    "title": "Mock tool run",
+                    "kind": "other",
+                    "name": "mock_tool",
+                    "status": "pending",
+                },
+            )
+            emit_update(
+                session_id,
+                {"sessionUpdate": "tool_call_update", "toolCallId": "call_tool", "status": "completed"},
+            )
+            emit_text(session_id, "tool-")
+            emit_text(session_id, "done")
+            finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+            return
+
+        # Default deterministic reply, split into chunks to exercise streaming.
+        emit_text(session_id, "MOCK_")
+        emit_text(session_id, f"OK(turn={turn}): ")
+        emit_text(session_id, prompt_text)
+        finish_prompt(request_id, session_id, session, cancel_event, "end_turn")
+    except Exception as exc:  # pragma: no cover - defensive
+        _debug(f"worker error {exc.__class__.__name__}")
+        finish_prompt(request_id, session_id, session, cancel_event, "cancelled")
+
+
+def handle_message(msg: dict[str, Any]) -> None:
+    method = msg.get("method")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if isinstance(method, str):
+        if "id" not in msg:
+            if method == "session/cancel":
+                session_id = params.get("sessionId")
+                with STATE_LOCK:
+                    session = _SESSIONS.get(session_id) if isinstance(session_id, str) else None
+                    event = session.get("cancel_event") if session else None
+                if event is not None:
+                    event.set()
+            return
+        request_id = msg.get("id")
+        if method == "initialize":
+            init_error = os.environ.get("CB_MOCK_INIT_ERROR", "").strip().lower()
+            if init_error in ("login", "auth"):
+                send_response(
+                    request_id,
+                    error={"code": -32001, "message": "login required: not logged in"},
+                )
+                return
+            if init_error in ("model", "model_unavailable"):
+                send_response(
+                    request_id,
+                    error={"code": -32002, "message": "model not found or unavailable"},
+                )
+                return
+            send_response(
+                request_id,
+                result={
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": os.environ.get("CB_MOCK_LOAD_SESSION", "1") != "0"
+                    },
+                    "agentInfo": {"name": "mock-codebuddy", "title": "Mock CodeBuddy ACP", "version": PACKAGE_VERSION},
+                    "authMethods": [],
+                },
+            )
+            return
+        if method == "session/new":
+            new_error = os.environ.get("CB_MOCK_NEW_ERROR", "").strip().lower()
+            if new_error in ("login", "auth"):
+                send_response(
+                    request_id,
+                    error={"code": -32001, "message": "login required: not logged in"},
+                )
+                return
+            if new_error in ("model", "model_unavailable"):
+                send_response(
+                    request_id,
+                    error={"code": -32002, "message": "model not found or unavailable"},
+                )
+                return
+            cwd = params.get("cwd") if isinstance(params.get("cwd"), str) else os.getcwd()
+            session_id = f"mock_sess_{uuid.uuid4().hex[:12]}"
+            session = {
+                "cwd": cwd,
+                "turns": 0,
+                "model": CLI_MODEL,
+                "effort": CLI_EFFORT,
+                "busy": False,
+                "cancel_event": None,
+            }
+            with STATE_LOCK:
+                _SESSIONS[session_id] = session
+            save_session(session_id, session)
+            send_response(request_id, result={"sessionId": session_id})
+            return
+        if method == "session/load":
+            session_id = params.get("sessionId")
+            if not isinstance(session_id, str):
+                send_response(request_id, error={"code": -32602, "message": "sessionId required"})
+                return
+            session = load_session_state(session_id)
+            if session is None:
+                send_response(request_id, error={"code": -32002, "message": "mock session not found"})
+                return
+            send_response(request_id, result={})
+            return
+        if method == "session/prompt":
+            session_id = params.get("sessionId")
+            prompt = params.get("prompt")
+            text_parts: list[str] = []
+            if isinstance(prompt, list):
+                for block in prompt:
+                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                        text_parts.append(block["text"])
+            prompt_text = "".join(text_parts)
+            with STATE_LOCK:
+                session = _SESSIONS.get(session_id) if isinstance(session_id, str) else None
+                if session is None:
+                    send_response(request_id, error={"code": -32002, "message": "mock session not found"})
+                    return
+                lower_prompt = prompt_text.lower()
+                if "[login]" in lower_prompt:
+                    send_response(
+                        request_id,
+                        error={"code": -32001, "message": "login required: not logged in"},
+                    )
+                    return
+                if "[model-unavailable]" in lower_prompt:
+                    send_response(
+                        request_id,
+                        error={"code": -32002, "message": "model not found or unavailable"},
+                    )
+                    return
+                if session.get("busy"):
+                    send_response(request_id, error={"code": -32000, "message": "mock session busy"})
+                    return
+                session["busy"] = True
+                cancel_event = threading.Event()
+                session["cancel_event"] = cancel_event
+                session["turns"] = int(session.get("turns", 0)) + 1
+                turn = session["turns"]
+            save_session(session_id, session)
+            threading.Thread(
+                target=run_prompt,
+                args=(request_id, session_id, session, prompt_text, turn, cancel_event),
+                name=f"mock-prompt-{turn}",
+                daemon=True,
+            ).start()
+            return
+        # Unknown request method
+        send_response(request_id, error={"code": -32601, "message": "mock method not found"})
+        return
+
+    # Response to a mock -> client request (e.g. permission)
+    if "id" in msg and ("result" in msg or "error" in msg):
+        request_id = msg.get("id")
+        with PENDING_LOCK:
+            entry = _PENDING.get(request_id)
+        if entry is not None:
+            entry["holder"]["msg"] = msg
+            entry["event"].set()
+
+
+def main(argv: list[str]) -> int:
+    global CLI_MODEL, CLI_EFFORT
+    if "--version" in argv and "--acp" not in argv:
+        sys.stdout.write(f"mock-codebuddy {PACKAGE_VERSION}\n")
+        return 0
+    if "--help" in argv and "--acp" not in argv:
+        if os.environ.get("CB_MOCK_HELP_HANG") == "1":
+            pid_file = os.environ.get("CB_MOCK_PID_FILE")
+            if pid_file:
+                try:
+                    Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
+                except OSError:
+                    pass
+            time.sleep(3600)
+            return 0
+        help_exit = os.environ.get("CB_MOCK_HELP_EXIT", "").strip()
+        if help_exit:
+            try:
+                code = int(help_exit)
+            except ValueError:
+                code = 1
+            if code != 0:
+                sys.stderr.write("mock help failed\n")
+                return code
+        sys.stdout.write(HELP_TEXT)
+        return 0
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        value: str | None = None
+        flag: str | None = None
+        if arg == "--model":
+            flag = "--model"
+        elif arg.startswith("--model="):
+            flag = "--model"
+            value = arg.split("=", 1)[1]
+        elif arg == "--effort":
+            flag = "--effort"
+        elif arg.startswith("--effort="):
+            flag = "--effort"
+            value = arg.split("=", 1)[1]
+        if flag is not None:
+            if value is None:
+                if i + 1 >= len(argv):
+                    sys.stderr.write(f"{flag} requires a value\n")
+                    return 2
+                value = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+            if flag == "--model":
+                CLI_MODEL = value
+            else:
+                CLI_EFFORT = value
+            continue
+        i += 1
+    pid_file = os.environ.get("CB_MOCK_PID_FILE")
+    if pid_file:
+        try:
+            Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+    if os.environ.get("CB_MOCK_BANNER") == "1":
+        # Exercise the client's banner-skipping path without logging anything.
+        try:
+            _OUT.write(b"mock startup banner password=supersecret-not-for-output\n")
+            _OUT.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            return 0
+    for raw in sys.stdin.buffer:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            continue
+        if isinstance(msg, dict):
+            try:
+                handle_message(msg)
+            except Exception as exc:  # pragma: no cover - defensive
+                _debug(f"handler error {exc.__class__.__name__}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

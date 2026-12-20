@@ -1,0 +1,80 @@
+# CodeBuddy Baton
+
+**简体中文** · [English](README_EN.md)
+
+把 Codex 的任务交给本机 CodeBuddy Code CLI，在原对话收取结果。Baton 通过 stdio 连接 MCP 与 ACP，无需操控桌面、模拟输入或保持登录终端开启。
+
+**v0.2.0-beta.1** · Python 3.11+ · [Apache-2.0](LICENSE) · [变更记录](CHANGELOG.md)
+
+## 快速开始
+
+1. 下载并解压发布包，在解压目录打开终端。准备 Python 3.11+、Codex 和支持 `--acp` 的[独立 CodeBuddy Code CLI](https://www.codebuddy.cn/docs/cli/installation)。运行 `codebuddy` 完成本人登录，退出 CLI。
+2. 按系统运行下面一条安装命令。先阅读[安装说明](docs/install.md)，确认安装路径和 Codex 配置改动。
+3. 重启 Codex，在新对话里要求调用 `cb_health` 和 `cb_list_workspaces`。握手通过仅代表协议可用，登录与额度需要真实派单验证。
+
+### 从 GitHub 安装
+
+需要 Git 和 Python 3.11+。请在空目录中运行。
+
+**macOS**
+```sh
+git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+```
+
+**Windows PowerShell**
+```powershell
+git clone --depth 1 --branch v0.2.0-beta.1 https://github.com/kunoyip-ops/codebuddy-baton.git
+if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
+```
+
+### 从发布包安装
+
+**macOS**
+```sh
+bash install.sh
+```
+
+**Windows PowerShell**
+```powershell
+.\install.ps1
+```
+
+## 第一次派单
+
+> 用 CodeBuddy Baton 在名为 demo 的工作区新建会话，不调用工具，只回复 READY。
+
+等价的 `cb_dispatch` 参数如下。此操作会向 CodeBuddy 发送提示词，可能消耗额度。
+
+```json
+{"workspace_name":"demo","new_session":true,"task":"Do not use tools. Reply only READY."}
+```
+
+配置工作区父目录后，首次派单会创建 demo。再次按名称派单会优先续接同目录的空闲会话。需要隔离上下文时传 `new_session: true`。已有项目用 `CB_BATON_ROOTS` 指定，先调用 `cb_list_workspaces` 获取 ID。
+
+| 操作 | MCP 工具 |
+| --- | --- |
+| 检查配置与模型 | `cb_health`、`cb_list_models` |
+| 创建或查找工作区 | `cb_create_workspace`、`cb_list_workspaces` |
+| 查找本进程会话 | `cb_list_sessions` |
+| 发送并等待 | `cb_dispatch` |
+| 长任务 | `cb_send` → `cb_wait`，用 `cb_status` 查看状态、`cb_cancel` 取消 |
+
+默认模型为 `deepseek-v4.1-flash`。新会话可传 `model` 和 `effort`。实际可用性取决于 CLI、账号与模型。等待超时后用原 run_id 继续等待，避免重复派单。检查任务的 state 和 error，MCP 调用成功不等于任务成功。
+
+## 权限与运行边界
+
+- `native` 模式下，CLI 发起审批时由你核对操作与参数，仅允许一次。手动配置默认 `reject`。工作目录白名单不能限制子进程的所有访问。请只在可信项目使用，详见[安全说明](SECURITY.md)。
+- 保持 MCP 宿主运行。工作区可重新发现，内存会话列表与运行记录会随进程退出而丢失。取消任务不会回滚已经完成的操作。
+- macOS arm64 已用 CodeBuddy Code 2.191.3 验证派单、续接和单次审批写入。Windows 原生审批仍需实机验收。其他 MCP 客户端未实测。
+
+## 维护
+
+在发布包目录执行 `python3 scripts/install.py doctor`（Windows 使用 `py -3` 替代 `python3`）。更新时解压新版，执行 `python3 scripts/install.py update`。卸载运行 `bash uninstall.sh` 或 `.\uninstall.ps1`。保留项目与 CLI 登录数据。
+
+[安装与维护](docs/install.md) · [配置项](docs/configuration.md) · [手动配置示例](examples/codex-config.toml) · [离线配置](examples/codex-config.mock.toml)
+
+在 Git 源码仓库中可运行 `python3 -m unittest discover -s tests -v`。请勿在问题报告里粘贴令牌、账号配置或私有任务内容。
+
+### 可选的跨进程恢复
+
+将 `CB_BATON_HISTORY_DIR` 指向工作区之外的独立私有目录。用 `cb_list_sessions(include_history=true)` 查找历史会话，再显式传入 `session_id`。Baton 只保存必要元数据，实际恢复依赖 CLI 的 session/load 能力。[会话恢复说明](docs/history.md)
