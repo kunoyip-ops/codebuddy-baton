@@ -4,9 +4,9 @@
 
 把 Codex 的任务交给本机 CodeBuddy Code CLI，在原对话收取结果。Baton 通过 stdio 连接 MCP 与 ACP，无需操控桌面、模拟输入或保持登录终端开启。
 
-Beta 4：[可选保存会话和工作区标题](docs/history.md)；[用量摘要](docs/efficiency.md)区分已上报和缺失的回合 token。委派活动仅反映观察到的工具事件，不代表已成功组队。
+Beta 5：静默项目派单会提示 CodeBuddy 优先直接读取、局部编辑和只读复核。遇到拒绝时查看 `silent_rejection.reason`，不自动重派。
 
-**v0.2.0-beta.4** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
+**v0.2.0-beta.5** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
 
 免点授权：安装或更新时指定 `--approval hybrid --approval-channel silent --preauth project`，重启 MCP。仅自动放行项目规则内操作，其他直接拒绝，不弹窗；需要逐条审批的 外部 checks 不执行。
 
@@ -23,7 +23,7 @@ Baton 让 Codex 负责拆分任务和验收，让 CodeBuddy 在独立会话里�
 ## 让 Agent 安装（复制这一句话）
 
 ```text
-请从 https://github.com/kunoyip-ops/codebuddy-baton 获取 v0.2.0-beta.4，检查本机依赖并按系统运行对应安装脚本，将 CodeBuddy Baton 注册到 Codex，保留现有配置和审批设置，遇到登录或授权时停下来让我操作，最后运行 doctor 并告诉我检查结果。
+请从 https://github.com/kunoyip-ops/codebuddy-baton 获取 v0.2.0-beta.5，检查本机依赖并按系统运行对应安装脚本，将 CodeBuddy Baton 注册到 Codex，保留现有配置和审批设置，遇到登录或授权时停下来让我操作，最后运行 doctor 并告诉我检查结果。
 ```
 
 ## 快速开始
@@ -38,12 +38,12 @@ Baton 让 Codex 负责拆分任务和验收，让 CodeBuddy 在独立会话里�
 
 **macOS**
 ```sh
-git clone --depth 1 --branch v0.2.0-beta.4 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+git clone --depth 1 --branch v0.2.0-beta.5 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
 ```
 
 **Windows PowerShell**
 ```powershell
-git clone --depth 1 --branch v0.2.0-beta.4 https://github.com/kunoyip-ops/codebuddy-baton.git
+git clone --depth 1 --branch v0.2.0-beta.5 https://github.com/kunoyip-ops/codebuddy-baton.git
 if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
 ```
 
@@ -125,12 +125,12 @@ bash install.sh
 - `mode=interrupt` 在旧回合确认取消后续发，已执行的操作不会回滚。需要按顺序追加时使用 `followup`。
 - 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建；`CB_BATON_PREAUTH=project`（默认关闭，仅 hybrid 搭配 client 或 silent）可 opt-in 方案D项目预授权（源码 Read/新建小 Write/唯一精确 Edit 与极小只读 ls/find/head，git 不自动放行）。[完整对照](docs/parity.md)
 
-## Beta 4：自动验收与节省核算
+## 自动验收与节省核算
 
 - 项目预授权下，派单可指定 `"checks":["builtin:python-syntax","builtin:json"]`，还可选 `builtin:toml`（TOML 语法）和 `builtin:conflicts`（合并冲突标记）。按文件类型选择，无匹配文件不算通过。只做静态检查，不运行项目代码，不等同于单元测试。不能混用外部命令。
 - 在 MCP 环境中设置 `CB_BATON_HISTORY_DIR` 为工作区外的独立私有绝对路径，重启后可查终态运行摘要。默认不启用，不保存聊天正文。
 - [效率统计与账单对照](docs/efficiency.md)：回传文本减少不等于账单节省。只有提供同验收条件的两组真实账单，才能比较净费用。
 
-Beta 4 安装或更新时可传 `--history-dir "/absolute/private/history"`。用 `cb_call` 调用 `cb_usage_report`，传 `{"compact":true}` 获取短报告；可追加时间范围和项目或会话 ID。[查询示例](docs/efficiency.md#按时间查询)
+安装或更新时可传 `--history-dir "/absolute/private/history"`。用 `cb_call` 调用 `cb_usage_report`，传 `{"compact":true}` 获取短报告；可追加时间范围和项目或会话 ID。[查询示例](docs/efficiency.md#按时间查询)
 
-**中断排查（Beta 4）**：配置历史目录后，重启时用 `cb_call` 调用 `cb_recovery_report`。报告区分本进程活跃、其他进程占用、疑似中断和不可判定，不会自动重发。先检查已落盘改动和外部操作，再决定是否续接。[操作示例](docs/history.md#中断排查)
+**中断排查**：配置历史目录后，重启时用 `cb_call` 调用 `cb_recovery_report`。报告区分本进程活跃、其他进程占用、疑似中断和不可判定，不会自动重发。先检查已落盘改动和外部操作，再决定是否续接。[操作示例](docs/history.md#中断排查)

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0-beta.5 — 静默派单修复 / Silent dispatch fixes
+
+### 中文
+
+- 仅在 hybrid + silent + project 下，首轮及续答提示 CodeBuddy 使用已定位的工作目录，优先直接读取和精确编辑，避免链式命令；只读查询需明确绝对路径。
+- 静默就地交付不再要求执行 Shell 自测。仍可显式选择内置静态检查，不等同于运行单元测试。
+- 结果新增 `silent_rejection`，显示最近一次静默拒绝原因及 `retry: false`。不扩大授权，不自动重派，提示不能保证模型遵循。
+- 升级：解压后运行 `python3 scripts/install.py update`，重启 Codex。源码直连用户更新至本标签后重启。
+
+### English
+
+- With hybrid + silent + project, initial and follow-up prompts favor direct reads and targeted edits in the assigned directory. Avoid chained commands and use explicit absolute paths for read-only queries.
+- Silent in-place delivery no longer asks for shell self-tests. Optional built-in static checks are not unit tests.
+- The new `silent_rejection` field reports the latest silent denial and `retry: false`. No expanded permissions or automatic redispatch. Guidance cannot guarantee model compliance.
+- Extract and run `python3 scripts/install.py update`, then restart Codex. For source-based setups, update to this tag and restart.
+
 ## 0.2.0-beta.4 — 静态验收与历史恢复 / Static checks and recovery
 
 ### 中文

@@ -12,7 +12,7 @@ Requires Python 3.11+ (standard library only).
 CLI examples::
 
     python scripts/package_release.py --list
-    python scripts/package_release.py --check-tag v0.2.0-beta.4
+    python scripts/package_release.py --check-tag v0.2.0-beta.5
     python scripts/package_release.py --output-dir dist
     python scripts/package_release.py --verify dist
 """

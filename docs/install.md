@@ -1,4 +1,4 @@
-# 安装、更新与卸载（v0.2.0-beta.4）
+# 安装、更新与卸载（v0.2.0-beta.5）
 
 `codebuddy-baton` 自带跨平台安装器，入口统一为 `scripts/install.py`，支持四个子命令：
 
@@ -117,7 +117,7 @@ python3.11 scripts/install.py install \
 | `--codex-config PATH` | Codex 的 `config.toml` |
 | `--cli PATH` | 指定独立 CodeBuddy Code CLI 的路径（会解析为绝对路径并校验） |
 | `--json` | 输出机器可读 JSON 结果 |
-| `--version`（顶层） | 打印安装器版本（`0.2.0-beta.4`） |
+| `--version`（顶层） | 打印安装器版本（`0.2.0-beta.5`） |
 
 ### 3.1 `install`
 
@@ -229,8 +229,8 @@ python3.11 scripts/install.py doctor [--install-dir PATH] [--cli PATH] [--json]
 {
   "command": "doctor",
   "ok": true,
-  "version": "0.2.0-beta.4",
-  "installed_version": "0.2.0-beta.4",
+  "version": "0.2.0-beta.5",
+  "installed_version": "0.2.0-beta.5",
   "checks": [{"name": "install", "ok": true, "message": "..."}],
   "summary": {"ok": true, "checks": 12, "errors": 0, "warnings": 0},
   "login": {"auth_verified": false, "guidance": "..."},

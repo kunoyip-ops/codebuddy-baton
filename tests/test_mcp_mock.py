@@ -314,7 +314,7 @@ class McpMockTests(unittest.TestCase):
             init = client.initialize()
             self.assertEqual(init["protocolVersion"], "2024-11-05")
             self.assertEqual(init["serverInfo"]["name"], "codebuddy-baton")
-            self.assertEqual(init["serverInfo"]["version"], "0.2.0-beta.4")
+            self.assertEqual(init["serverInfo"]["version"], "0.2.0-beta.5")
             self.assertIn("cb_dispatch", init["instructions"])
             self.assertIn("cb_list_models", init["instructions"])
             tools = client.request("tools/list", {})
@@ -2395,7 +2395,7 @@ class ModelEffortTests(unittest.TestCase):
         try:
             init = client.initialize()
             self.assertEqual(init["serverInfo"]["version"], CB_VERSION)
-            self.assertEqual(CB_VERSION, "0.2.0-beta.4")
+            self.assertEqual(CB_VERSION, "0.2.0-beta.5")
             self.assertIn("cb_list_models", init["instructions"])
             payload, is_error = client.call_tool("cb_list_models", {})
             self.assertFalse(is_error, payload)
@@ -3568,7 +3568,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertEqual(overlap.backend, "mock")
 
     def test_version_and_help_parser_formats(self) -> None:
-        self.assertEqual(CB_VERSION, "0.2.0-beta.4")
+        self.assertEqual(CB_VERSION, "0.2.0-beta.5")
         parsed = parse_cli_help(
             "Available models: foo, bar\n"
             "Options:\n"

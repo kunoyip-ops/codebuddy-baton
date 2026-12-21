@@ -4,9 +4,9 @@
 
 Delegate work from Codex to the local CodeBuddy Code CLI and receive a compact result in the same conversation. Baton bridges MCP and ACP over stdio. It needs no desktop automation or persistent login terminal.
 
-Beta 4: [opt-in session and workspace titles](docs/history.md) and [usage summaries](docs/efficiency.md) that distinguish reported turn tokens from missing data. Delegation events do not prove a team was created.
+Beta 5: Silent project tasks now request direct reads, targeted edits and read-only review. Check `silent_rejection.reason` on denial. No automatic redispatch.
 
-**v0.2.0-beta.4** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
+**v0.2.0-beta.5** · Python 3.11+ · [Source-Available License 1.0](LICENSE) · [Changelog](CHANGELOG.md)
 
 For unattended use, install or update with `--approval hybrid --approval-channel silent --preauth project` and restart MCP. Only operations matching project rules are auto-approved. All other permission requests and manual checks are declined without prompts.
 
@@ -23,7 +23,7 @@ Baton lets Codex plan and review while CodeBuddy executes in a separate session.
 ## Install with an agent (copy this prompt)
 
 ```text
-Please fetch v0.2.0-beta.4 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
+Please fetch v0.2.0-beta.5 from https://github.com/kunoyip-ops/codebuddy-baton, check local prerequisites, run the installer for my OS to register CodeBuddy Baton with Codex, preserve my existing configuration and approval settings, pause for me to handle any sign-in or authorization, then run doctor and report the results.
 ```
 
 ## Quick start
@@ -38,12 +38,12 @@ Requires Git and Python 3.11+. Run in an empty directory.
 
 **macOS**
 ```sh
-git clone --depth 1 --branch v0.2.0-beta.4 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
+git clone --depth 1 --branch v0.2.0-beta.5 https://github.com/kunoyip-ops/codebuddy-baton.git && bash codebuddy-baton/install.sh
 ```
 
 **Windows PowerShell**
 ```powershell
-git clone --depth 1 --branch v0.2.0-beta.4 https://github.com/kunoyip-ops/codebuddy-baton.git
+git clone --depth 1 --branch v0.2.0-beta.5 https://github.com/kunoyip-ops/codebuddy-baton.git
 if ($LASTEXITCODE -eq 0) { & .\codebuddy-baton\install.ps1 }
 ```
 
@@ -131,7 +131,7 @@ Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report
 - `team=true` requests swarm mode. The CLI decides whether to create teammates.
 - `mode=interrupt` sends a replacement after confirmed cancellation. It cannot undo completed actions. Use `followup` to queue instead.
 
-## Beta 4: unattended checks and cost comparison
+## unattended checks and cost comparison
 
 - With project preauthorization, select static checks by file type, e.g. `"checks":["builtin:python-syntax","builtin:json"]`. Also available: `builtin:toml` (TOML syntax) and `builtin:conflicts` (merge markers). No matching files means no pass. These checks do not run project code or replace tests. Do not mix them with external commands.
 - Set `CB_BATON_HISTORY_DIR` to a private absolute path outside workspaces to retain terminal run summaries across restarts. Off by default; no chat bodies are saved.
@@ -139,4 +139,4 @@ Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report
 
 Pass `--history-dir "/absolute/private/history"` on install or update. For a short report, call `cb_usage_report` via `cb_call` with `{"compact":true}`. Optionally filter by `workspace_id` or `session_id` and timezone-aware `since` (inclusive) and `until` (exclusive) completion times. Use `--no-history` to stop recording without deleting stored data.
 
-**Recovery (Beta 4):** With history enabled, use `cb_call` with `{"name":"cb_recovery_report","arguments":{"limit":5}}` after a restart. The report distinguishes local activity, another process holding a lock, suspected interruptions and indeterminate sessions. Check prior changes and external effects before explicitly continuing with `session_id` and `expected_cwd`. Nothing is replayed automatically.
+**Recovery:** With history enabled, use `cb_call` with `{"name":"cb_recovery_report","arguments":{"limit":5}}` after a restart. The report distinguishes local activity, another process holding a lock, suspected interruptions and indeterminate sessions. Check prior changes and external effects before explicitly continuing with `session_id` and `expected_cwd`. Nothing is replayed automatically.

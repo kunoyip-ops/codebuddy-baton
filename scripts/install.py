@@ -42,7 +42,7 @@ except ModuleNotFoundError:  # pragma: no cover - only on Python < 3.11
     tomllib = None  # type: ignore[assignment]
 
 
-TARGET_VERSION = "0.2.0-beta.4"
+TARGET_VERSION = "0.2.0-beta.5"
 MIN_PYTHON = (3, 11)
 PROJECT_NAME = "codebuddy-baton"
 SERVER_NAME = "codebuddy-baton"

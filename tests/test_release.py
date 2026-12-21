@@ -25,7 +25,7 @@ from typing import Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "package_release.py"
-VERSION = "0.2.0-beta.4"
+VERSION = "0.2.0-beta.5"
 CHECKSUM_FILE = "SHA256SUMS.txt"
 
 
