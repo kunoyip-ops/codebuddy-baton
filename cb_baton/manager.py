@@ -63,6 +63,19 @@ MAX_APPROVAL_TITLE_CHARS = 300
 MAX_APPROVAL_TARGET_CHARS = 500
 INTERRUPT_PENDING_STATE = "pending_interrupt"
 INTERRUPT_COOLDOWN_S = 2.0
+# Appended to ACP prompts only when hybrid+silent+project preauthorization is
+# active.  It guides the model away from exploratory shell commands that the
+# silent policy rejects; it never changes approval decisions or retries a run.
+SILENT_PROJECT_GUIDANCE_HEADER = "[CodeBuddy Baton 静默项目预授权规则]"
+SILENT_PROJECT_GUIDANCE = "\n".join(
+    [
+        "",
+        SILENT_PROJECT_GUIDANCE_HEADER,
+        "cwd已定位：不要执行 cd、git status、echo，不要使用链式命令或管道；"
+        "已知目标文件先用 Read 直接读取，再用 Edit 精确修改；仅新建用 Write。使用 Read/Edit/Write 的绝对路径。不要调用 Glob、Grep、TodoWrite 或 Shell 自测；ls、find、head 仅在命令单独执行且合规只读时使用，必须带明确绝对路径（不可省略或用点）。已知文件名直接 Read，不列目录。"
+        "禁止拆解、改写或换方式绕过审批；审批被拒绝或权限不足时立即停止并如实报告，不要重试。",
+    ]
+)
 _TARGET_KEYS = (
     "path",
     "file_path",
@@ -76,6 +89,13 @@ _TARGET_KEYS = (
     "command",
     "cmd",
 )
+
+
+def with_silent_project_guidance(prompt: str) -> str:
+    """Append the silent-project guidance once, preserving the original text."""
+    if SILENT_PROJECT_GUIDANCE in prompt:
+        return prompt
+    return prompt.rstrip() + "\n" + SILENT_PROJECT_GUIDANCE
 
 
 @dataclass
@@ -3530,8 +3550,18 @@ class BatonManager:
 
     def _run_prompt(self, run: Run, task: str, continuation: bool = False) -> None:
         acp_prompt = task
+        silent_project = (
+            self.config.approval_mode == "hybrid"
+            and self.config.approval_channel == "silent"
+            and self.config.preauth == "project"
+        )
+        if silent_project:
+            acp_prompt = with_silent_project_guidance(acp_prompt)
         if run.delivery == efficiency.DELIVERY_IN_PLACE and not continuation:
-            acp_prompt = acp_prompt.rstrip() + "\n" + efficiency.IN_PLACE_INSTRUCTIONS
+            delivery_prompt = efficiency.IN_PLACE_INSTRUCTIONS
+            if silent_project:
+                delivery_prompt = delivery_prompt.replace("并自行运行必要的自测", "，仅做只读复核，不执行自测命令")
+            acp_prompt = acp_prompt.rstrip() + "\n" + delivery_prompt
         if not continuation and run.checks and run.checks[0].startswith("builtin:"):
             acp_prompt += (
                 "\n静态验收由 Baton 在本轮结束后执行：" + ", ".join(run.checks)
@@ -5200,6 +5230,10 @@ class BatonManager:
             out["pending_approval"] = run.pending_approval.compact_status()
         if run.approvals:
             out["approval"] = run.approvals[0].compact()
+            for record in reversed(run.approvals):
+                if (record.reason or "").startswith("silent_reject:"):
+                    out["silent_rejection"] = {"reason": record.reason, "retry": False}
+                    break
             if len(run.approvals) > 1:
                 out["approval_count"] = len(run.approvals)
         if run.usage is not None:

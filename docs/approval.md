@@ -148,3 +148,9 @@ python3 -m unittest discover -s tests -v
 ## 隔离验收原型（未开放）
 
 隔离运行器仅作离线模拟验证，未接入 MCP checks。silent 不会因此自动执行项目测试，缺少容器运行时也不会改在宿主执行。
+
+## 静默项目派单的前置提示
+
+仅 `hybrid + silent + project` 下，桥在发送给 CodeBuddy 的提示中说明工作目录已经定位，优先使用 Read、Edit、Write，避免以 `cd`、Git、echo 或组合命令开场。必要的只读查询优先单独调用。提示是保守的操作建议，不改变审批白名单，也不能保证模型遵循。
+
+遇到 `silent_reject:unsupported_command` 时，检查该次审批记录或 `cb_usage` 的 `approval_reasons`。取消不代表已回滚；核对实际变更后再决定下一步，不自动重派。

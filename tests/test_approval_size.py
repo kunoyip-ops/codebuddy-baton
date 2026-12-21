@@ -155,6 +155,20 @@ class ApprovalSizeTests(unittest.TestCase):
         self.assertEqual(run.checks_results[0]["reason"], "silent_reject")
         popup.assert_not_called()
 
+    def test_silent_project_preflight_chain_stays_denied(self):
+        from unittest.mock import Mock
+        popup = Mock(side_effect=AssertionError("unexpected prompt"))
+        m = self._new_manager(channel="silent", dialog_runner=popup, elicitation_runner=popup)
+        acp, session, run = self._new_run(m)
+        raw = {"command": "cd . && git status --short && echo ready && ls"}
+        self._emit_tool_update(run, "call", raw, tool_name="Bash")
+        response = self._request(m, acp, self._params(session, "call", raw, tool_name="Bash"))
+        self.assertEqual(response["outcome"]["optionId"], "reject-once")
+        self.assertEqual(len(run.approvals), 1)
+        self.assertEqual(run.approvals[0].reason, "silent_reject:unsupported_command")
+        self.assertIsNone(run.pending_approval)
+        popup.assert_not_called()
+
     def test_silent_project_boundary(self):
         from unittest.mock import Mock
         popup = Mock(side_effect=AssertionError("unexpected prompt"))

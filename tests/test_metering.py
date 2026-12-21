@@ -541,6 +541,7 @@ class ManagerConsumptionTests(unittest.TestCase):
             def __init__(self, acp: FakeAcp) -> None:
                 self.lock = threading.RLock()
                 self.config = SimpleNamespace(
+                    approval_mode="reject",
                     run_timeout_s=1,
                     kill_grace_s=0.1,
                     max_final_chars=1000,
