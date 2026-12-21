@@ -8,7 +8,7 @@ Beta 5：静默项目派单会提示 CodeBuddy 优先直接读取、局部编辑
 
 **v0.2.0-beta.5** · Python 3.11+ · [源码可见许可 1.0](LICENSE) · [变更记录](CHANGELOG.md)
 
-免点授权：安装或更新时指定 `--approval hybrid --approval-channel silent --preauth project`，重启 MCP。仅自动放行项目规则内操作，其他直接拒绝，不弹窗；需要逐条审批的 外部 checks 不执行。
+免点授权：安装或更新时指定 `--approval hybrid --approval-channel silent --preauth project`，重启 MCP。仅自动放行项目规则内操作，其他直接拒绝，不弹窗；需要逐条审批的外部 checks 不执行。
 
 > 允许个人和企业内部使用，独立工作成果可商用。对外分发 Baton 或其衍生版本须免费并提供完整源码；销售、付费捆绑或提供收费服务须另获书面授权。旧版 [v0.2.0-beta.1](https://github.com/kunoyip-ops/codebuddy-baton/blob/v0.2.0-beta.1/LICENSE)，该版本仍适用 Apache-2.0。
 
@@ -90,6 +90,8 @@ bash install.sh
 
 ## 维护
 
+更新后重启 Codex，调用 `cb_health`，确认 `version` 为 `0.2.0-beta.5`。使用静默项目模式时，再确认 `approval.channel = silent` 和 `approval.preauth.enabled = true`。
+
 在发布包目录执行 `python3 scripts/install.py doctor`（Windows 使用 `py -3` 替代 `python3`）。更新时解压新版，执行 `python3 scripts/install.py update`。卸载运行 `bash uninstall.sh` 或 `.\uninstall.ps1`。保留项目与 CLI 登录数据。
 
 [安装与维护](docs/install.md) · [配置项](docs/configuration.md) · [手动配置示例](examples/codex-config.toml) · [离线配置](examples/codex-config.mock.toml)
@@ -102,13 +104,28 @@ bash install.sh
 
 ## 原地派单与效率统计
 
-需要 CodeBuddy 直接在当前项目目录修改并自测时，显式传 `delivery:"in_place"`；`expected_cwd` 只做规范化后的精确匹配校验，不扩权、不创建目录，不符会在派单前拒绝：
+### Beta 5：静默原地修改
+
+启用 `hybrid + silent + project` 后，Baton 会告诉 CodeBuddy 工作目录已定位，优先直接读取目标文件、精确修改唯一片段，再只读复核，不要求自行执行 Shell 测试。只读查询需写明绝对路径，避免用 `cd … && git status && ls` 开场。这些提示不扩大权限。
+
+下面是 `cb_dispatch` 示例。把两处路径替换成同一个已授权的 Python 项目目录。`expected_cwd` 在派单前核对规范化路径，不创建目录、不授予访问权限。
 
 ```json
-{"task":"修复解析缺陷并运行相关测试","cwd":"/abs/project","delivery":"in_place","expected_cwd":"/abs/project"}
+{
+  "task": "将 pagination.py 中的分页上限从 2 改为 3，只修改对应片段，读回确认。",
+  "cwd": "/abs/project",
+  "expected_cwd": "/abs/project",
+  "delivery": "in_place",
+  "checks": [
+    "builtin:python-syntax",
+    "builtin:conflicts"
+  ]
+}
 ```
 
-`in_place` 会在原任务后追加交付约定：仅在当前 cwd 修改并自测，只回变更/证据/阻塞；审批被拒或受阻即停、不重试不绕过、不回传完整源码。省略时保持原默认行为。用 `cb_send` 时配合返回的 `run_id` 调用 `cb_wait`。
+查看 `state` 和 `checks_ok`。这两项只检查 Python 语法和合并冲突标记，不能证明业务功能正常。使用 `cb_send` 时，把返回的 `run_id` 交给 `cb_wait`。
+
+任务中止时，即使第一项操作已获批准，也要查看 `silent_rejection.reason` 中最近一次拒绝原因。例如，`ls_missing_path` 表示未指定目录，`whole_file_overwrite` 表示编辑会覆盖整个文件。看到 `retry: false` 时停止并核对已有改动，不自动重派。取消不会回滚。
 
 通过 `cb_call` 调用 `cb_usage`、`cb_usage_report`、`cb_task_summary` 可查询效率统计（默认仅内存；配置历史目录后可跨进程查询终态摘要）。口径：
 
@@ -117,13 +134,13 @@ bash install.sh
 - CLI usage 每个 run 只保留最新快照（`used`/`size` 与 `cost` 金额/币种），不跨 run 累计上下文快照，不推算账单节省比例；费用按币种分桶。
 - 不保存提示词、结果正文、工具原文或凭证正文。完整说明见 [docs/efficiency.md](docs/efficiency.md)。
 
-## Beta 2 新功能
+## 其他派单选项
 
 - `interactive=true` 允许任务暂停提问。用 `cb_call` 调用 `cb_answer` 提交答案，不能代替权限审批。
-- `checks` 指定外部验收命令时。任务成功后，每条命令都需要本人确认；silent 下拒绝执行。
+- `checks` 指定外部验收命令时，任务成功后，每条命令都需要本人确认；silent 下拒绝执行。
 - `team=true` 请求 CLI 以 swarm 模式启动，实际组队由 CLI 决定。
 - `mode=interrupt` 在旧回合确认取消后续发，已执行的操作不会回滚。需要按顺序追加时使用 `followup`。
-- 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建；`CB_BATON_PREAUTH=project`（默认关闭，仅 hybrid 搭配 client 或 silent）可 opt-in 方案D项目预授权（源码 Read/新建小 Write/唯一精确 Edit 与极小只读 ls/find/head，git 不自动放行）。[完整对照](docs/parity.md)
+- 可选 [混合审批](docs/approval.md) 只自动放行符合规则的文档读取和新建；`CB_BATON_PREAUTH=project`（默认关闭，仅 hybrid 搭配 client 或 silent）可启用项目预授权（源码 Read/新建小 Write/唯一精确 Edit 与极小只读 ls/find/head，git 不自动放行）。[完整对照](docs/parity.md)
 
 ## 自动验收与节省核算
 

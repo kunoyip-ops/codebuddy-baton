@@ -89,6 +89,8 @@ The default model is `deepseek-v4.1-flash`. A new session can specify `model` an
 
 ## Maintenance
 
+After updating, restart Codex and call `cb_health`. Check that `version` is `0.2.0-beta.5`. For silent project mode, also verify `approval.channel = silent` and `approval.preauth.enabled = true`.
+
 From the release directory run `python3 scripts/install.py doctor` (use `py -3` instead of `python3` on Windows). Extract a newer release and run `python3 scripts/install.py update` to upgrade. Run `bash uninstall.sh` or `.\uninstall.ps1` to uninstall. Keep your projects and CLI login data.
 
 [Manual configuration](examples/codex-config.toml) · [Offline example](examples/codex-config.mock.toml) · [Environment variables in Chinese](docs/configuration.md)
@@ -103,19 +105,34 @@ Set `CB_BATON_HISTORY_DIR` to a dedicated private directory outside workspaces. 
 
 Use `message` and `reasoning_effort` as aliases for `task` and `effort`. With an explicit `session_id`, set `mode: "followup"` to queue up to 16 messages in order. Failure or cancellation of the active turn clears pending work. In-flight steering is unsupported.
 
-Use `cb_read_session` for recent in-memory messages and `cb_list_sessions` with `query` to search. Through `cb_call`, list runs, inspect activity, edit or remove queued messages, and change display titles for the current process. See [the comparison in Chinese](docs/parity.md).
+Use `cb_read_session` for recent in-memory messages and `cb_list_sessions` with `query` to search. Through `cb_call`, list runs, inspect activity, edit or remove queued messages, and change display titles. Titles are in memory by default; enable history and `CB_BATON_PERSIST_TITLES=1` to persist explicit titles. See [the comparison in Chinese](docs/parity.md).
 
 Optional `hybrid` approval allows eligible document reads and small new document writes. Other requests require review or are declined in silent mode. An explicit opt-in `CB_BATON_PREAUTH=project` (default off; `hybrid` with `client` or `silent`) adds project pre-authorization for source reads/small new writes/unique precise edits and a tiny read-only `ls`/`find`/`head` grammar; `git` is never auto-approved. See [approval details](docs/approval.md).
 
 ## In-place dispatch and efficiency stats
 
-To make CodeBuddy edit and test directly in the current project directory, explicitly pass `delivery:"in_place"`. `expected_cwd` is only an exact normalized-path assertion: it never widens scope or creates directories, and mismatches are rejected before dispatch:
+### Beta 5: silent in-place edits
+
+With `hybrid + silent + project`, Baton tells CodeBuddy that the working directory is already set. It recommends reading the target directly, editing a unique fragment and reviewing the result without running shell tests. Read-only queries need explicit absolute paths. Avoid chained commands such as `cd … && git status && ls`. Guidance does not grant additional permissions.
+
+Example for `cb_dispatch`: replace both paths with the same authorized Python project directory. `expected_cwd` checks the normalized path before dispatch. It never creates directories or grants access.
 
 ```json
-{"task":"Fix the parser bug and run the relevant tests","cwd":"/abs/project","delivery":"in_place","expected_cwd":"/abs/project"}
+{
+  "task": "In pagination.py, change the page limit from 2 to 3. Edit only that fragment and read it back.",
+  "cwd": "/abs/project",
+  "expected_cwd": "/abs/project",
+  "delivery": "in_place",
+  "checks": [
+    "builtin:python-syntax",
+    "builtin:conflicts"
+  ]
+}
 ```
 
-`in_place` appends a delivery contract: modify and test only in the current cwd, reply only with changes/evidence/blockers; stop on rejection or blockage without retrying or bypassing approval, and do not return full source. Omit it for the unchanged default behavior. With `cb_send`, use the returned `run_id` with `cb_wait`.
+Check `state` and `checks_ok`. The two checks cover Python syntax and merge markers, not application behavior. With `cb_send`, pass the returned `run_id` to `cb_wait`.
+
+If a task stops, inspect `silent_rejection.reason` for the latest denial, even if an earlier tool was approved. For example, `ls_missing_path` means the directory was omitted; `whole_file_overwrite` means the edit would replace the entire file. With `retry: false`, stop and review existing changes. Cancellation does not roll them back.
 
 Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report`, and `cb_task_summary` (read-only; memory by default, with optional persistent run summaries). Definitions:
 
@@ -124,14 +141,14 @@ Efficiency stats are available through `cb_call` as `cb_usage`, `cb_usage_report
 - Each run keeps only its latest CLI usage snapshot (`used`/`size` and `cost` amount/currency); context snapshots are never accumulated across runs, and no billing savings are inferred; costs are bucketed by currency.
 - Prompts, result bodies, raw tool payloads, and credentials are never stored in stats. See [docs/efficiency.md](docs/efficiency.md) for details.
 
-## Beta 2 controls
+## Other dispatch options
 
 - With `interactive=true`, answer a pending question via `cb_call` → `cb_answer`. Answers never grant permissions.
 - External `checks` run after success. Each command requires explicit human approval and is declined in silent mode.
 - `team=true` requests swarm mode. The CLI decides whether to create teammates.
 - `mode=interrupt` sends a replacement after confirmed cancellation. It cannot undo completed actions. Use `followup` to queue instead.
 
-## unattended checks and cost comparison
+## Unattended checks and cost comparison
 
 - With project preauthorization, select static checks by file type, e.g. `"checks":["builtin:python-syntax","builtin:json"]`. Also available: `builtin:toml` (TOML syntax) and `builtin:conflicts` (merge markers). No matching files means no pass. These checks do not run project code or replace tests. Do not mix them with external commands.
 - Set `CB_BATON_HISTORY_DIR` to a private absolute path outside workspaces to retain terminal run summaries across restarts. Off by default; no chat bodies are saved.
